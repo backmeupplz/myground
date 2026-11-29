@@ -674,7 +674,9 @@ pub fn list_installed_apps_with_state(base: &Path) -> Vec<(String, InstalledAppS
 // ── Storage path validation ──────────────────────────────────────────────────
 
 /// Validate that a storage path does not traverse to sensitive system directories.
+/// Every caller mounts it as a Docker `host:/target` volume, so `:` is refused too.
 pub fn validate_storage_path(path: &str) -> Result<(), AppError> {
+    validate_mount_source(path)?;
     let p = std::path::Path::new(path);
     for component in p.components() {
         if matches!(component, std::path::Component::ParentDir) {
@@ -705,6 +707,27 @@ pub fn validate_storage_path(path: &str) -> Result<(), AppError> {
         }
     }
     Ok(())
+}
+
+/// Docker mounts host paths as `host:/target`, so a `:` breaks the mount. Settings saves only run this
+/// check: the blocked-folder list above stays at install, storage update and verify, as before.
+pub fn validate_mount_source(path: &str) -> Result<(), AppError> {
+    if path.contains(':') {
+        return Err(AppError::Invalid(
+            "Storage path must not contain ':'".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A backup repository is either `s3:...` or a local path that gets mounted.
+pub fn validate_repository(repo: &str) -> Result<(), AppError> {
+    if repo.starts_with("s3:") || !repo.contains(':') {
+        return Ok(());
+    }
+    Err(AppError::Invalid(
+        "Backup repository must not contain ':' unless it is an s3: URL".into(),
+    ))
 }
 
 // ── Storage path resolution ─────────────────────────────────────────────────
@@ -1264,6 +1287,11 @@ s3_secret_key = "SK2"
         assert!(validate_storage_path("/root/.ssh").is_err());
         assert!(validate_storage_path("/var/lib/docker/overlay").is_err());
         assert!(validate_storage_path("/tmp/evil").is_err());
+    }
+
+    #[test]
+    fn validate_storage_path_blocks_colon() {
+        assert!(validate_storage_path("/mnt/a:b").is_err());
     }
 
     #[test]

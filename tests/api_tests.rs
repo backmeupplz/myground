@@ -1689,3 +1689,103 @@ async fn backup_jobs_survive_state_reload() {
     assert_eq!(jobs[0]["id"].as_str(), Some(job_id));
     assert_eq!(jobs[0]["schedule"], "daily");
 }
+
+#[tokio::test]
+async fn extra_folder_host_path_with_colon_returns_400() {
+    let (router, cookie, data_dir) = app_authed_with_dir();
+    mark_installed(&data_dir, "jellyfin");
+    let (status, json) = put_json_auth(
+        router,
+        "/api/apps/jellyfin/folders",
+        r#"{"folders":[{"container_path":"/extra","host_path":"/mnt/a:b"}]}"#,
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        json["message"]
+            .as_str()
+            .unwrap()
+            .contains("must not contain ':'"),
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn saving_repository_or_storage_path_with_colon_returns_400() {
+    let (router, cookie, data_dir) = app_authed_with_dir();
+    mark_installed(&data_dir, "whoami");
+    let (_, created) = post_json_auth(
+        router.clone(),
+        "/api/backup/jobs",
+        r#"{"app_id":"whoami","destination_type":"local"}"#,
+        &cookie,
+    )
+    .await;
+    let job_id = created["id"].as_str().unwrap();
+    let cases = [
+        (
+            "POST",
+            "/api/backup/jobs".to_string(),
+            r#"{"app_id":"whoami","destination_type":"local","repository":"/mnt/a:b"}"#,
+        ),
+        (
+            "PUT",
+            format!("/api/backup/jobs/{job_id}"),
+            r#"{"repository":"/mnt/a:b"}"#,
+        ),
+        (
+            "PUT",
+            "/api/backup/config".to_string(),
+            r#"{"repository":"/mnt/a:b"}"#,
+        ),
+        (
+            "PUT",
+            "/api/config".to_string(),
+            r#"{"version":"0.1.0","default_storage_path":"/mnt/a:b"}"#,
+        ),
+        (
+            "PUT",
+            "/api/config".to_string(),
+            r#"{"version":"0.1.0","default_local_destination":{"repository":"/mnt/a:b"}}"#,
+        ),
+    ];
+    for (method, path, body) in cases {
+        let (status, json) = if method == "POST" {
+            post_json_auth(router.clone(), &path, body, &cookie).await
+        } else {
+            put_json_auth(router.clone(), &path, body, &cookie).await
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("must not contain ':'"),
+            "{json}"
+        );
+    }
+    // S3 repositories keep their scheme.
+    let (status, _) = put_json_auth(
+        router,
+        "/api/backup/config",
+        r#"{"repository":"s3:https://s3.amazonaws.com/bucket"}"#,
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn saving_paths_under_blocked_folders_still_works() {
+    // Root installs keep their data under /root, and Settings sends the defaults it was given back.
+    let (router, cookie) = app_authed();
+    let (status, json) = put_json_auth(
+        router,
+        "/api/config",
+        r#"{"version":"0.1.0","default_storage_path":"/root/.myground/apps","default_local_destination":{"repository":"/root/backups"}}"#,
+        &cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+}

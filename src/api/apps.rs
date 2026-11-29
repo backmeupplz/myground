@@ -1511,11 +1511,11 @@ pub async fn app_extra_folders_update(
             )
             .into_response());
         }
-        if folder.container_path.contains("..") {
+        if folder.container_path.contains("..") || folder.container_path.contains(':') {
             return Err(action_err(
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "Container path must not contain '..': '{}'",
+                    "Container path must not contain '..' or ':': '{}'",
                     folder.container_path
                 ),
             )

@@ -53,6 +53,9 @@ pub async fn backup_config_update(
     State(state): State<AppState>,
     Json(body): Json<BackupConfig>,
 ) -> impl IntoResponse {
+    if let Some(Err(e)) = body.repository.as_deref().map(config::validate_repository) {
+        return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
     match config::save_backup_config(&state.data_dir, &body) {
         Ok(()) => action_ok("Backup config updated").into_response(),
         Err(e) => action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -515,6 +518,9 @@ pub async fn backup_jobs_create(
     if let Err(e) = config::validate_app_id(&body.app_id) {
         return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
+    if let Some(Err(e)) = body.repository.as_deref().map(config::validate_repository) {
+        return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
 
     let mut svc_state = match config::load_app_state(&state.data_dir, &body.app_id) {
         Ok(s) if s.installed => s,
@@ -598,6 +604,9 @@ pub async fn backup_jobs_update(
     Path(id): Path<String>,
     Json(body): Json<UpdateJobRequest>,
 ) -> impl IntoResponse {
+    if let Some(Err(e)) = body.repository.as_deref().map(config::validate_repository) {
+        return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
     for (app_id, mut st) in config::list_installed_apps_with_state(&state.data_dir) {
         if let Some(job) = st.backup_jobs.iter_mut().find(|j| j.id == id) {
             if let Some(ref r) = body.repository {

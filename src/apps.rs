@@ -908,14 +908,8 @@ pub fn install_app_setup(
             // Path-type variables are used as Docker bind-mount volumes — validate
             // them the same way we validate storage paths to block sensitive dirs.
             if iv.input_type == "path" {
-                config::validate_storage_path(v)?;
-                // The compose file mounts it as `path:/target`.
-                if v.contains(':') {
-                    return Err(AppError::Invalid(format!(
-                        "{} must not contain ':'",
-                        iv.label
-                    )));
-                }
+                config::validate_storage_path(v)
+                    .map_err(|e| AppError::Invalid(format!("{}: {e}", iv.label)))?;
             }
             if let Some(format) = iv.format {
                 format
@@ -1673,6 +1667,19 @@ mod tests {
             None,
         ) else {
             panic!("installed a path with ':'");
+        };
+        assert!(err.to_string().contains("must not contain ':'"), "{err}");
+        let vars = HashMap::from([("MEDIA_PATH".to_string(), "/mnt/media".to_string())]);
+        let Err(err) = install_app_setup(
+            dir.path(),
+            &registry,
+            "jellyfin",
+            Some("/mnt/a:b"),
+            Some(&vars),
+            None,
+            None,
+        ) else {
+            panic!("installed a storage path with ':'");
         };
         assert!(err.to_string().contains("must not contain ':'"), "{err}");
     }

@@ -60,6 +60,25 @@ pub async fn global_config_update(
     State(state): State<AppState>,
     Json(body): Json<GlobalConfig>,
 ) -> impl IntoResponse {
+    let repos = [
+        &body.default_local_destination,
+        &body.default_remote_destination,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|d| d.repository.as_deref());
+    let checks = body
+        .default_storage_path
+        .as_deref()
+        .map(config::validate_mount_source)
+        .into_iter()
+        .chain(repos.map(config::validate_repository));
+    for check in checks {
+        if let Err(e) = check {
+            return action_err(axum::http::StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
+    }
+
     // Load existing config and only allow updating safe fields.
     // Auth and Tailscale must be modified through their own endpoints.
     let existing = match config::load_global_config(&state.data_dir) {
