@@ -14,12 +14,16 @@ services:
       timeout: 3s
       retries: 10
       start_period: 3s
+    environment:
+      # Not FB_*: filebrowser reads those as its own settings.
+      MG_FB_USERNAME: "${FB_USERNAME}"
+      MG_FB_PASSWORD: "${FB_PASSWORD}"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         if [ ! -f /config/.initialized ]; then
           /bin/filebrowser config init --database /config/filebrowser.db >/dev/null 2>&1 || true
-          /bin/filebrowser users add "${FB_USERNAME}" "${FB_PASSWORD}" --perm.admin --database /config/filebrowser.db >/dev/null 2>&1 || true
+          /bin/filebrowser users add --perm.admin --database /config/filebrowser.db -- "$$MG_FB_USERNAME" "$$MG_FB_PASSWORD" >/dev/null 2>&1 || true
           touch /config/.initialized
         fi
         exec /bin/filebrowser --database /config/filebrowser.db --root /srv --address 0.0.0.0 --port 80

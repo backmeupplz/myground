@@ -15,6 +15,7 @@ key = "HEADSCALE_SERVER_URL"
 label = "Public Headscale URL"
 description = "HTTPS origin clients use as their control server, for example https://vpn.example.com"
 input_type = "text"
+format = "url"
 required = true
 default = "https://vpn.example.com"
 
@@ -23,6 +24,7 @@ key = "HEADSCALE_BASE_DOMAIN"
 label = "MagicDNS base domain"
 description = "Internal DNS suffix; it must differ from the public control-server hostname, for example internal.vpn.example.com"
 input_type = "text"
+format = "domain"
 required = true
 default = "internal.vpn.example.com"
 

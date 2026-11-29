@@ -74,7 +74,10 @@ pub fn generate_compose(
         };
         let key = &tpl[open + 2..open + 2 + len];
         pos = open + 2 + len + 1;
-        if let Some(value) = env.get(key) {
+        // `$${KEY}` is compose's escape for a literal `${KEY}`, which a script
+        // in the container expands from its own environment: not a slot.
+        let escaped = tpl[..open].bytes().rev().take_while(|&b| b == b'$').count() % 2 == 1;
+        if let Some(value) = env.get(key).filter(|_| !escaped) {
             lits.push(&tpl[start..open]);
             // Values are literals: escape `$` so compose doesn't interpolate them.
             slots.push((key, value.replace('$', "$$")));
@@ -881,5 +884,93 @@ mod tests {
             let yaml = generate_compose(&def, &env, true).unwrap_or_else(|e| panic!("{id}: {e}"));
             validate_compose(&yaml).unwrap_or_else(|e| panic!("{id}: {e}"));
         }
+    }
+
+    /// The cross-reference of install variables against the slots they fill:
+    /// a free-form value may only be a whole YAML string (an environment entry,
+    /// which scripts read as `"$$VAR"`). Embedded in a larger string, such as a
+    /// shell command, URL or config file, it needs a `format` (or is a path).
+    #[test]
+    fn free_form_install_values_only_fill_whole_strings() {
+        fn strings<'a>(v: &'a serde_yaml::Value, out: &mut Vec<&'a str>) {
+            use serde_yaml::Value;
+            match v {
+                Value::String(s) => out.push(s),
+                Value::Sequence(seq) => seq.iter().for_each(|x| strings(x, out)),
+                Value::Mapping(m) => m.iter().for_each(|(k, x)| {
+                    strings(k, out);
+                    strings(x, out);
+                }),
+                Value::Tagged(t) => strings(&t.value, out),
+                _ => {}
+            }
+        }
+        for (id, def) in crate::registry::load_registry() {
+            for iv in &def.install_variables {
+                if iv.format.is_some() || iv.input_type == "path" {
+                    continue;
+                }
+                let mut env = def.defaults.clone();
+                let mut rest = def.compose_template.as_str();
+                while let Some(open) = rest.find("${") {
+                    rest = &rest[open + 2..];
+                    let key = &rest[..rest.find('}').unwrap()];
+                    env.entry(key.to_string())
+                        .or_insert_with(|| "/x/1".to_string());
+                }
+                env.insert(iv.key.clone(), "mgmark".to_string());
+                let yaml = generate_compose(&def, &env, true).unwrap();
+                let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+                let mut all = Vec::new();
+                strings(&doc, &mut all);
+                for s in all.into_iter().filter(|s| s.contains("mgmark")) {
+                    assert_eq!(
+                        s, "mgmark",
+                        "{id}: {} is embedded in a larger string",
+                        iv.key
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generate_compose_leaves_escaped_slots_to_the_container() {
+        let def = dummy_app_def(
+            "a",
+            "x: \"$${V}\"\ny: \"$$$${V}\"\nz: \"$$$${V}${V}\"\n",
+            HashMap::new(),
+            Vec::new(),
+        );
+        let env = HashMap::from([("V".to_string(), "/m".to_string())]);
+        assert_eq!(
+            generate_compose(&def, &env, true).unwrap(),
+            "x: \"$${V}\"\ny: \"$$$${V}\"\nz: \"$$$${V}/m\"\n"
+        );
+    }
+
+    #[test]
+    fn filebrowser_script_reads_credentials_from_its_environment() {
+        let def = &crate::registry::load_registry()["filebrowser"];
+        let mut env = def.defaults.clone();
+        for k in ["BIND_IP", "EXIT_PORT", "STORAGE_browse", "FB_USERNAME"] {
+            env.insert(k.to_string(), "1".to_string());
+        }
+        let pw = r#"p"a'$x \`"#;
+        env.insert("FB_PASSWORD".to_string(), pw.to_string());
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&generate_compose(def, &env, true).unwrap()).unwrap();
+        let svc = &doc["services"]["filebrowser"];
+        let want = pw.replace('$', "$$");
+        assert_eq!(
+            svc["environment"]["MG_FB_PASSWORD"].as_str(),
+            Some(want.as_str())
+        );
+        let script = svc["command"][0].as_str().unwrap();
+        assert!(
+            script.contains(r#"-- "$$MG_FB_USERNAME" "$$MG_FB_PASSWORD""#),
+            "{script}"
+        );
+        assert!(!script.contains("p\"a"), "{script}");
     }
 }

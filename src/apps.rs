@@ -899,22 +899,30 @@ pub fn install_app_setup(
     env_overrides.insert("EXIT_PORT".to_string(), port.to_string());
     if let Some(vars) = variables {
         for (k, v) in vars {
-            compose::validate_env_key(k)?;
+            // Only declared variables: the rest of the template (database
+            // passwords in URLs and healthcheck commands) holds fixed values.
+            let Some(iv) = def.install_variables.iter().find(|iv| iv.key == *k) else {
+                return Err(AppError::Invalid(format!("{app_id} has no variable {k}")));
+            };
             compose::validate_env_value(v)?;
             // Path-type variables are used as Docker bind-mount volumes — validate
             // them the same way we validate storage paths to block sensitive dirs.
-            if def
-                .install_variables
-                .iter()
-                .any(|iv| iv.key == *k && iv.input_type == "path")
-            {
+            if iv.input_type == "path" {
                 config::validate_storage_path(v)?;
+                // The compose file mounts it as `path:/target`.
+                if v.contains(':') {
+                    return Err(AppError::Invalid(format!(
+                        "{} must not contain ':'",
+                        iv.label
+                    )));
+                }
             }
-            let hashed = def
-                .install_variables
-                .iter()
-                .any(|iv| iv.key == *k && iv.hash);
-            let v = if hashed {
+            if let Some(format) = iv.format {
+                format
+                    .check(v)
+                    .map_err(|why| AppError::Invalid(format!("{} {why}", iv.label)))?;
+            }
+            let v = if iv.hash {
                 compose::argon2_hash(v)?
             } else {
                 v.clone()
@@ -1594,6 +1602,79 @@ mod tests {
         assert!(err.to_string().contains("T_ARG"), "{err}");
         assert!(!err.to_string().starts_with("IO error"), "{err}");
         assert!(!config::app_dir(dir.path(), "t").exists());
+    }
+
+    #[test]
+    fn install_refuses_undeclared_and_misshapen_values() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let ok = HashMap::from([
+            (
+                "HEADSCALE_SERVER_URL".to_string(),
+                "https://vpn.example.com".to_string(),
+            ),
+            (
+                "HEADSCALE_BASE_DOMAIN".to_string(),
+                "in.vpn.example.com".to_string(),
+            ),
+        ]);
+        for (k, v, want) in [
+            (
+                "HEADSCALE_SERVER_URL",
+                "https://a\".com",
+                "Public Headscale URL must be a URL",
+            ),
+            (
+                "HEADSCALE_BASE_DOMAIN",
+                "a b",
+                "MagicDNS base domain may only contain",
+            ),
+            (
+                "KANEO_DB_PASSWORD",
+                "x",
+                "has no variable KANEO_DB_PASSWORD",
+            ),
+        ] {
+            let mut vars = ok.clone();
+            vars.insert(k.to_string(), v.to_string());
+            let Err(err) = install_app_setup(
+                dir.path(),
+                &registry,
+                "headscale",
+                None,
+                Some(&vars),
+                None,
+                None,
+            ) else {
+                panic!("installed {k}={v}");
+            };
+            assert!(matches!(err, AppError::Invalid(_)), "{err}");
+            assert!(err.to_string().contains(want), "{err}");
+            assert!(!config::app_dir(dir.path(), "headscale").exists());
+        }
+        install_app_setup(
+            dir.path(),
+            &registry,
+            "headscale",
+            None,
+            Some(&ok),
+            None,
+            None,
+        )
+        .unwrap();
+        let vars = HashMap::from([("MEDIA_PATH".to_string(), "/mnt/a:b".to_string())]);
+        let Err(err) = install_app_setup(
+            dir.path(),
+            &registry,
+            "jellyfin",
+            None,
+            Some(&vars),
+            None,
+            None,
+        ) else {
+            panic!("installed a path with ':'");
+        };
+        assert!(err.to_string().contains("must not contain ':'"), "{err}");
     }
 
     #[test]

@@ -23,6 +23,7 @@ description = "Logging verbosity: debug, info, warning, or error"
 key = "VOICEBOX_MODELS_DIR"
 label = "Model cache path"
 input_type = "text"
+format = "path"
 required = true
 default = "/home/voicebox/.cache/huggingface"
 description = "Container path for downloaded Hugging Face models. Keep the default unless you know Voicebox needs a custom model directory."

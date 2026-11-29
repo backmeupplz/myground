@@ -128,6 +128,65 @@ pub struct InstallVariable {
     /// Store only an Argon2id PHC hash of the value (e.g. Vaultwarden's ADMIN_TOKEN).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hash: bool,
+    /// Restrict the value to this shape at install. For values the compose file
+    /// embeds in a larger string (a config file a script writes, a port or
+    /// volume spec) or a script uses unquoted, where any character outside it
+    /// could break that string. `url` still allows `'`, `;`, `&` and `()`, so it
+    /// is not safe inside a shell command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<ValueFormat>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ValueFormat {
+    /// `http(s)://` followed by URL characters only.
+    Url,
+    /// Letters, digits, dots and hyphens.
+    Domain,
+    /// An absolute path of letters, digits, `/`, `.`, `_` and `-`.
+    Path,
+    /// An IPv4 address.
+    Ipv4,
+    /// Space-separated hostnames or IP addresses: letters, digits, `.`, `-`,
+    /// `:`, `[`, `]` and spaces.
+    Hosts,
+}
+
+impl ValueFormat {
+    /// Why `value` doesn't fit, as the end of a sentence about the field.
+    pub fn check(self, value: &str) -> Result<(), &'static str> {
+        let only = |extra: &str| {
+            !value.is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+        };
+        let ok = match self {
+            Self::Url => {
+                (value.starts_with("http://") || value.starts_with("https://"))
+                    && only("-._~:/?#[]@!&'()*+,;=%")
+            }
+            Self::Domain => only(".-"),
+            Self::Path => value.starts_with('/') && only("/._-"),
+            Self::Ipv4 => value.parse::<std::net::Ipv4Addr>().is_ok(),
+            Self::Hosts => only(".-:[] ") && !value.trim().is_empty(),
+        };
+        if ok {
+            return Ok(());
+        }
+        Err(match self {
+            Self::Url => {
+                "must be a URL starting with http:// or https://, without spaces or quotes"
+            }
+            Self::Domain => "may only contain letters, digits, dots and hyphens",
+            Self::Path => {
+                "must be an absolute path made of letters, digits, slashes, dots, underscores and hyphens"
+            }
+            Self::Ipv4 => "must be an IPv4 address such as 127.0.0.1",
+            Self::Hosts => "may only contain hostnames or IP addresses separated by spaces",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1246,5 +1305,67 @@ mod tests {
         let notes = headscale.metadata.post_install_notes.as_ref().unwrap();
         assert!(notes.contains("Do not put it behind Cloudflare Proxy"));
         assert!(notes.contains("Existing Tailscale nodes are not migrated automatically"));
+    }
+
+    #[test]
+    fn value_formats_accept_their_shape_only() {
+        use ValueFormat::*;
+        for (f, ok, bad) in [
+            (
+                Url,
+                "https://vpn.example.com:8443/x?a=b",
+                vec![
+                    "vpn.example.com",
+                    "https://a b",
+                    "https://a\"b",
+                    "http://a\\b",
+                    "https://a$b",
+                ],
+            ),
+            (
+                Domain,
+                "internal.vpn-1.example.com",
+                vec!["", "a b", "a\"b", "a/b", "a_b"],
+            ),
+            (
+                Path,
+                "/home/voicebox/.cache/hf_1-x",
+                vec!["", "rel/path", "/a b", "/a:b", "/a\"b", "/a$b"],
+            ),
+            (
+                Ipv4,
+                "0.0.0.0",
+                vec!["", "::1", "1.2.3.4:5", "localhost", "1.2.3.256"],
+            ),
+            (
+                Hosts,
+                "127.0.0.1 any.example.com [::1]",
+                vec!["", " ", "1.2.3.4|5.6.7.8", "a@b", "$x", "a,b"],
+            ),
+        ] {
+            assert!(f.check(ok).is_ok(), "{f:?} {ok}");
+            for b in bad {
+                assert!(f.check(b).is_err(), "{f:?} accepted {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn install_variable_defaults_fit_their_format() {
+        let mut formatted = 0;
+        for (id, def) in load_registry() {
+            for iv in &def.install_variables {
+                let Some(f) = iv.format else { continue };
+                formatted += 1;
+                for d in [iv.default.as_ref(), def.defaults.get(&iv.key)]
+                    .into_iter()
+                    .flatten()
+                {
+                    f.check(d)
+                        .unwrap_or_else(|e| panic!("{id} {}: {d:?} {e}", iv.key));
+                }
+            }
+        }
+        assert!(formatted >= 4);
     }
 }

@@ -43,7 +43,7 @@ services:
 
         TOKEN=$$(curl -sf "$$HUB/api/collections/users/auth-with-password" \
           -H "Content-Type: application/json" \
-          -d "{\"identity\":\"$$ADMIN_EMAIL\",\"password\":\"$$ADMIN_PASSWORD\"}" | jq -r '.token')
+          -d "$$(jq -n --arg identity "$$ADMIN_EMAIL" --arg password "$$ADMIN_PASSWORD" '{$$identity, $$password}')" | jq -r '.token')
 
         if [ -z "$$TOKEN" ] || [ "$$TOKEN" = "null" ]; then
           echo "Auth failed"; exit 1
