@@ -277,6 +277,19 @@ fn domain_bound_apps(state: &AppState) -> Vec<String> {
         .collect()
 }
 
+/// The tailnet name was just learned: re-render every public-URL app in the
+/// background, so its address switches from the LAN fallback to its Tailscale
+/// URL (apps regenerated while the tailnet was unknown got the fallback).
+pub(crate) fn spawn_refresh_all_public_url_apps(state: &AppState) {
+    let s = state.clone();
+    tokio::spawn(async move {
+        // Serialised with a Tailscale enable's regeneration pass, which holds it too.
+        let _lock = s.install_lock.lock().await;
+        let ids = config::list_installed_apps(&s.data_dir);
+        refresh_public_url_apps(&s, &ids).await;
+    });
+}
+
 /// Re-render and restart the given apps whose compose embeds their public
 /// address (`${APP_PUBLIC_URL}` / `${APP_PUBLIC_URLS}`), so a domain change,
 /// or an upgrade (called at startup), reaches the app. Stopped apps are only

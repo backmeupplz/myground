@@ -566,7 +566,9 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
     if ts_cfg.enabled && ts_cfg.tailnet.is_none() {
         if let Some(tn) = crate::tailscale::detect_tailnet().await {
             ts_cfg.tailnet = Some(tn);
-            let _ = config::save_tailscale_config(&state.data_dir, &ts_cfg);
+            if config::save_tailscale_config(&state.data_dir, &ts_cfg).is_ok() {
+                super::cloudflare::spawn_refresh_all_public_url_apps(&state);
+            }
         }
     }
     let tailnet = if ts_cfg.enabled {

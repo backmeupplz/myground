@@ -151,6 +151,8 @@ pub enum ValueFormat {
     /// Space-separated hostnames or IP addresses: letters, digits, `.`, `-`,
     /// `:`, `[`, `]` and spaces.
     Hosts,
+    /// Letters, digits, `-` and `_` (a code apps would misread with a dot).
+    Token,
 }
 
 impl ValueFormat {
@@ -171,6 +173,7 @@ impl ValueFormat {
             Self::Path => value.starts_with('/') && only("/._-"),
             Self::Ipv4 => value.parse::<std::net::Ipv4Addr>().is_ok(),
             Self::Hosts => only(".-:[] ") && !value.trim().is_empty(),
+            Self::Token => only("-_"),
         };
         if ok {
             return Ok(());
@@ -185,6 +188,7 @@ impl ValueFormat {
             }
             Self::Ipv4 => "must be an IPv4 address such as 127.0.0.1",
             Self::Hosts => "may only contain hostnames or IP addresses separated by spaces",
+            Self::Token => "may only contain letters, digits, hyphens and underscores",
         })
     }
 }
@@ -939,8 +943,31 @@ mod tests {
         assert_eq!(vw.storage[0].name, "data");
         assert_eq!(vw.install_variables.len(), 1);
         assert_eq!(vw.install_variables[0].key, "ADMIN_TOKEN");
+        assert!(vw.metadata.post_install_notes.is_some());
         assert_eq!(vw.install_variables[0].input_type, "password");
         assert!(vw.compose_template.contains("vaultwarden/server:latest"));
+    }
+
+    #[test]
+    fn plaintext_sets_its_public_url_and_backs_up_data() {
+        let registry = load_registry();
+        let pt = &registry["plaintext"];
+        assert_eq!(pt.metadata.category, "security");
+        // Distroless image: no shell for a compose healthcheck, so no [health] (it would pin the status at "starting").
+        assert!(pt.health.is_none());
+        assert!(
+            pt.compose_template
+                .contains(r#"PLAINTEXT_URL: "${APP_PUBLIC_URLS}""#)
+        );
+        assert!(pt.compose_template.contains("${BIND_IP}:${EXIT_PORT}:8080"));
+        assert_eq!(pt.storage.len(), 1);
+        assert_eq!(pt.storage[0].container_path, "/data");
+        assert!(pt.metadata.backup_supported);
+        let code = &pt.install_variables[0];
+        assert_eq!(code.key, "PLAINTEXT_SETUP_CODE");
+        assert_eq!(code.input_type, "password");
+        assert!(code.required);
+        assert_eq!(code.format, Some(ValueFormat::Token));
     }
 
     #[test]
@@ -1342,6 +1369,7 @@ mod tests {
                 "127.0.0.1 any.example.com [::1]",
                 vec!["", " ", "1.2.3.4|5.6.7.8", "a@b", "$x", "a,b"],
             ),
+            (Token, "Tcjy-lHOJ_9", vec!["", "a.b", "a b", "a~b", "a$b"]),
         ] {
             assert!(f.check(ok).is_ok(), "{f:?} {ok}");
             for b in bad {

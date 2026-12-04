@@ -4,6 +4,7 @@ description = "Lightweight Bitwarden-compatible password manager server — mana
 icon = "lock"
 website = "https://github.com/dani-garcia/vaultwarden"
 category = "security"
+post_install_notes = """Vaultwarden requires HTTPS — the Bitwarden web vault rejects insecure connections. Enable Tailscale or a Cloudflare tunnel in MyGround before using it.\nNew sign-ups are off: invite users from the admin panel (/admin)."""
 
 [[install_variables]]
 key = "ADMIN_TOKEN"
@@ -17,8 +18,6 @@ description = "Only an Argon2 hash is stored. Save this token in your password m
 container_port = 80
 path = "/alive"
 interval_secs = 15
-
-post_install_notes = """Vaultwarden requires HTTPS — the Bitwarden web vault rejects insecure connections. Enable Tailscale or a Cloudflare tunnel in MyGround before using it.\nNew sign-ups are off: invite users from the admin panel (/admin)."""
 
 [[storage.volumes]]
 name = "data"

@@ -101,7 +101,9 @@ pub async fn tailscale_status(State(state): State<AppState>) -> Json<TailscaleSt
         if let Some(ref tn) = detected {
             let mut updated = ts_cfg.clone();
             updated.tailnet = Some(tn.clone());
-            let _ = config::save_tailscale_config(&state.data_dir, &updated);
+            if config::save_tailscale_config(&state.data_dir, &updated).is_ok() {
+                super::cloudflare::spawn_refresh_all_public_url_apps(&state);
+            }
         }
         detected
     } else {
@@ -289,7 +291,9 @@ pub async fn tailscale_config_update(
             }
         }
 
-        // Inject sidecars into all installed apps
+        // Inject sidecars into all installed apps. The lock keeps a tailnet
+        // refresh (spawn_refresh_all_public_url_apps) from running beside this.
+        let _lock = state.install_lock.lock().await;
         let installed = config::list_installed_apps(&state.data_dir);
         for id in &installed {
             regenerate_app_compose(&state, id, auth_key, false).await;

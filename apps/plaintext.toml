@@ -1,0 +1,23 @@
+[metadata]
+name = "Plaintext"
+description = "End-to-end encrypted password manager for you and the people you share vaults with"
+icon = "key-round"
+website = "https://getplaintext.org"
+category = "security"
+post_install_notes = """Plaintext only accepts sign-ins at the addresses MyGround gives it, so enter one of these as the server address in the apps and the command line: the Cloudflare domain bound to this app, or its https:// Tailscale address while Tailscale is on for it. Headscale gives a plain http:// address, which clients accept only under a base domain ending in .internal, .lan, .local or .home.arpa. With Tailscale off for this app, turn on LAN access and use the http:// LAN address. Clients accept that only for a private address, so on a VPS use Tailscale or a Cloudflare domain.
+Create the first account with your setup code: install the plaintext command line from https://getplaintext.org and run `plaintext signup --server <app URL> --username <name> --invite=<setup code>`, or use the first-run screen of a Plaintext app (the web app needs an https:// address). That account is the admin. Invite everyone else with `plaintext user invite`, which prints the signup command to send them, or from Settings → People in the apps.
+The server has no web page of its own, so Open shows a "not found" page. That's expected: use the address in the apps.
+Every hour the server saves a consistent copy of its database to backup/plaintext.db, which backups include. To restore, stop the app and restore the snapshot to its data folder, which puts the files in a data subfolder there. Copy data/backup/plaintext.db over plaintext.db (if plaintext.db was missing, chown the copy to the data folder's owner), delete plaintext.db-wal, plaintext.db-shm and the data subfolder, then start the app."""
+
+[[install_variables]]
+key = "PLAINTEXT_SETUP_CODE"
+label = "Setup code"
+input_type = "password"
+required = true
+description = "The first account enters it to sign up. Use only letters, digits, - and _ (no dots)."
+format = "token"
+
+[[storage.volumes]]
+name = "data"
+container_path = "/data"
+description = "SQLite database, attachments and the hourly backup copy"
