@@ -316,6 +316,7 @@ export interface TailscaleAppInfo {
   url: string | null;
   sidecar_running: boolean;
   tailscale_disabled: boolean;
+  auth_key_rejected: boolean;
 }
 
 export interface CloudflareStatus {

@@ -679,6 +679,8 @@
   <li>Enable Tailscale per-app — each gets a sidecar container with its own Tailscale node</li>
 </ol>
 
+<p>Make the key reusable: MyGround keeps it and uses it each time an app joins. Tailscale auth keys expire after 90 days at most, and once yours does, new apps can't join the network. MyGround then marks them as crashing with a note about the key, and you can paste a new key under <strong>Auth key</strong> on the Private Network page. Apps that are already connected stay connected.</p>
+
 <p>Features:</p>
 <ul>
   <li><strong>Per-app sidecar</strong> — Each app gets its own Tailscale identity and HTTPS certificate via MagicDNS</li>

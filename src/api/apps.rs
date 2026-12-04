@@ -637,6 +637,7 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
     // Check sidecar serving for apps that are healthy + have tailscale enabled.
     // We run these concurrently to limit latency.
     let mut sidecar_futures = Vec::new();
+    let mut ts_apps = Vec::new();
     let ts_enabled = ts_cfg.enabled;
     for entry in &entries {
         let is_deploying = deploying_set.contains(&entry.id);
@@ -649,8 +650,10 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
 
         if !has_ts || is_deploying {
             sidecar_futures.push(None);
+            ts_apps.push(false);
             continue;
         }
+        ts_apps.push(true);
 
         // Only check sidecar if app has running containers and is otherwise healthy
         let containers = container_map.get(&entry.id);
@@ -700,8 +703,35 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
         ));
     }
 
+    // A sidecar whose auth key was refused restart-loops forever, so say so
+    // instead of showing a running app that never joins the private network.
+    let suspects: Vec<usize> = (0..apps.len())
+        .filter(|&i| ts_apps[i] && !apps[i].ready && apps[i].status != "stopped")
+        .collect();
+    let rejected = futures_util::future::join_all(
+        suspects
+            .iter()
+            .map(|&i| crate::tailscale::is_sidecar_auth_key_rejected(&apps[i].id)),
+    )
+    .await;
+    for (&i, rejected) in suspects.iter().zip(rejected) {
+        if rejected {
+            apps[i].status = "crashing".into();
+            apps[i].status_detail = auth_key_rejected_detail(&ts_cfg);
+        }
+    }
+
     apps.sort_by(|a, b| a.id.cmp(&b.id));
     Json(apps)
+}
+
+fn auth_key_rejected_detail(ts_cfg: &config::TailscaleConfig) -> String {
+    let provider = if ts_cfg.is_headscale() {
+        "Headscale"
+    } else {
+        "Tailscale"
+    };
+    format!("{provider} auth key expired or revoked: add a new one on the Private Network page")
 }
 
 // ── App lifecycle endpoints ─────────────────────────────────────────────────
@@ -752,12 +782,15 @@ pub async fn app_install(
     let variables = body.as_ref().and_then(|b| b.variables.clone());
     let display_name = body.as_ref().and_then(|b| b.display_name.as_deref());
 
-    let ts_key = state
-        .tailscale_key
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .or_else(|| crate::tailscale::read_exit_node_auth_key(&state.data_dir));
+    // The exit node's .env first: the CLI can replace the key there, which a
+    // running server's in-memory copy would never see.
+    let ts_key = crate::tailscale::read_exit_node_auth_key(&state.data_dir).or_else(|| {
+        state
+            .tailscale_key
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    });
     match crate::apps::install_app_setup(
         &state.data_dir,
         &state.registry,

@@ -4,10 +4,19 @@ import { usePolling } from "../hooks/use-polling";
 import { TailscaleGuide } from "../components/tailscale-guide";
 import { HostnameEditor } from "../components/hostname-editor";
 
+function authKeyError(provider: string, key: string) {
+  return provider === "tailscale" && key && !key.startsWith("tskey-auth-")
+    ? "That doesn't look like a Tailscale auth key. It should start with \"tskey-auth-\"."
+    : "";
+}
+
 export function Tailscale(_props: { path?: string }) {
   const fetcher = useCallback(() => api.tailscaleStatus(), []);
   const [status, loading, refetch] = usePolling<TailscaleStatus>(fetcher, 10000);
   const [authKey, setAuthKey] = useState("");
+  const [newKey, setNewKey] = useState("");
+  const [replacingKey, setReplacingKey] = useState(false);
+  const [keyNotice, setKeyNotice] = useState("");
   const [provider, setProvider] = useState<"tailscale" | "headscale">("tailscale");
   const [loginServer, setLoginServer] = useState("");
   const [saving, setSaving] = useState(false);
@@ -25,8 +34,8 @@ export function Tailscale(_props: { path?: string }) {
   const handleSave = async () => {
     setError("");
     const key = authKey.trim();
-    if (provider === "tailscale" && key && !key.startsWith("tskey-auth-")) {
-      setError("That doesn't look like a Tailscale auth key. It should start with \"tskey-auth-\".");
+    if (authKeyError(provider, key)) {
+      setError(authKeyError(provider, key));
       return;
     }
     if (provider === "headscale" && !/^https:\/\/[^/]+\/?$/.test(loginServer.trim())) {
@@ -47,6 +56,25 @@ export function Tailscale(_props: { path?: string }) {
       setError(e instanceof Error ? e.message : "Failed to save");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleReplaceKey = async () => {
+    const key = newKey.trim();
+    const invalid = authKeyError(status?.provider ?? "tailscale", key);
+    setError(invalid);
+    setKeyNotice("");
+    if (invalid) return;
+    setReplacingKey(true);
+    try {
+      await api.saveTailscaleConfig({ enabled: true, auth_key: key });
+      setNewKey("");
+      setKeyNotice("Key replaced. New apps will use it, and apps stuck on the old key were restarted with it.");
+      refetch();
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : "Failed to replace the auth key");
+    } finally {
+      setReplacingKey(false);
     }
   };
 
@@ -191,6 +219,24 @@ export function Tailscale(_props: { path?: string }) {
         )}
       </section>
 
+      {/* Refused auth key banner */}
+      {status?.enabled && status.apps.some((a) => a.auth_key_rejected) && (
+        <section class="bg-red-900/20 border border-red-500/30 rounded-lg p-4 flex gap-3">
+          <span class="text-red-400 shrink-0 text-lg">&#9888;</span>
+          <div>
+            <p class="text-sm font-medium text-red-300">
+              {status.provider === "headscale" ? "Headscale" : "Tailscale"} refused the auth key
+            </p>
+            <p class="text-xs text-gray-400 mt-1">
+              {status.apps.filter((a) => a.auth_key_rejected).map((a) => a.app_id).join(", ")}{" "}
+              can't join the private network because the auth key has expired or was revoked
+              {status.provider === "tailscale" && " (Tailscale auth keys last 90 days at most)"}.
+              Paste a new reusable key under Auth key below and these apps will reconnect.
+            </p>
+          </div>
+        </section>
+      )}
+
       {/* HTTPS not enabled banner */}
       {status?.provider === "tailscale" && status?.exit_node_running && status?.https_enabled === false && (
         <section class="bg-red-900/20 border border-red-500/30 rounded-lg p-4 flex gap-3">
@@ -315,6 +361,32 @@ export function Tailscale(_props: { path?: string }) {
               >
                 {saving ? "Disabling..." : "Disable"}
               </button>
+            </div>
+            <div class="py-2 px-3 bg-gray-800 rounded space-y-2">
+              <div>
+                <p class="text-sm text-gray-200">Auth key</p>
+                <p class="text-xs text-gray-500">
+                  New apps join the network with this key. Paste a new reusable key when the old one expires; apps already connected stay connected.
+                </p>
+              </div>
+              <div class="flex gap-2">
+                <input
+                  type="text"
+                  aria-label="New auth key"
+                  value={newKey}
+                  onInput={(e) => setNewKey((e.target as HTMLInputElement).value)}
+                  placeholder={status.provider === "headscale" ? "Headscale reusable pre-auth key" : "tskey-auth-..."}
+                  class="flex-1 min-w-0 px-3 py-2 bg-gray-900 border border-gray-700 rounded text-gray-100 font-mono text-sm focus:outline-none focus:border-gray-500"
+                />
+                <button
+                  onClick={handleReplaceKey}
+                  disabled={replacingKey || !newKey.trim()}
+                  class="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white text-sm rounded disabled:opacity-50 shrink-0"
+                >
+                  {replacingKey ? "Replacing..." : "Replace"}
+                </button>
+              </div>
+              {keyNotice && <p class="text-xs text-green-400">{keyNotice}</p>}
             </div>
             {status.exit_node_running && (
               <div class="space-y-2">
@@ -462,7 +534,12 @@ export function Tailscale(_props: { path?: string }) {
                     <span class="text-gray-200 font-medium">
                       {svc.app_id}
                     </span>
-                    {!svc.tailscale_disabled && (
+                    {!svc.tailscale_disabled && svc.auth_key_rejected && (
+                      <span class="text-xs px-1.5 py-0.5 rounded bg-red-900/50 text-red-400">
+                        key rejected
+                      </span>
+                    )}
+                    {!svc.tailscale_disabled && !svc.auth_key_rejected && (
                       <span
                         class={`text-xs px-1.5 py-0.5 rounded ${
                           svc.sidecar_running

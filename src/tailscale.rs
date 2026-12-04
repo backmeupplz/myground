@@ -147,15 +147,21 @@ pub async fn ensure_exit_node(
 
     // Write auth key to .env (only when provided — first start)
     if let Some(key) = auth_key {
-        let env_path = exit_dir.join(".env");
-        std::fs::write(&env_path, format!("TS_AUTHKEY={key}\n"))
-            .map_err(|e| AppError::Io(format!("Write exit node .env: {e}")))?;
-        crate::compose::restrict_file_permissions(&env_path);
+        write_exit_node_auth_key(base, key)?;
     }
 
     let compose_cmd = crate::compose::detect_command().await?;
     crate::compose::run(&compose_cmd, &exit_dir, &["up", "-d"]).await?;
 
+    Ok(())
+}
+
+/// Store the auth key in the exit node's `.env`, where new app sidecars get it from.
+pub fn write_exit_node_auth_key(base: &Path, key: &str) -> Result<(), AppError> {
+    let env_path = base.join("tailscale-exit").join(".env");
+    std::fs::write(&env_path, format!("TS_AUTHKEY={key}\n"))
+        .map_err(|e| AppError::Io(format!("Write exit node .env: {e}")))?;
+    crate::compose::restrict_file_permissions(&env_path);
     Ok(())
 }
 
@@ -1095,9 +1101,12 @@ pub async fn is_sidecar_running(instance_id: &str) -> bool {
 /// Check if the Tailscale sidecar is actively serving (BackendState == "Running").
 /// Returns `false` if the container isn't running or status can't be determined.
 pub async fn is_sidecar_serving(instance_id: &str) -> bool {
-    let container = sidecar_container_name(instance_id);
+    is_container_serving(&sidecar_container_name(instance_id)).await
+}
+
+async fn is_container_serving(container: &str) -> bool {
     let output = tokio::process::Command::new("docker")
-        .args(["exec", &container, "tailscale", "status", "--json"])
+        .args(["exec", container, "tailscale", "status", "--json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
@@ -1117,6 +1126,68 @@ pub async fn is_sidecar_serving(instance_id: &str) -> bool {
         .and_then(|v| v.as_str())
         .map(|s| s == "Running")
         .unwrap_or(false)
+}
+
+/// Whether containerboot logged that the control server refused its auth key
+/// (expired, revoked, deleted or already used). Tailscale says
+/// `backend error: invalid key: API key does not exist`; the rest are
+/// Headscale's pre-auth key errors.
+fn logs_show_auth_key_rejected(logs: &str) -> bool {
+    let logs = logs.to_ascii_lowercase();
+    [
+        "invalid key:",
+        "invalid authkey",
+        "invalid pre auth key",
+        "authkey expired",
+        "authkey revoked",
+        "authkey already used",
+        // older Headscale releases
+        "authkey has already been used",
+        "authkey not found",
+    ]
+    .iter()
+    .any(|needle| logs.contains(needle))
+}
+
+/// Whether an app's sidecar is off the private network because its auth key
+/// was refused. It then restart-loops until it gets a new key.
+/// A stopped sidecar (the user stopped the app) never counts.
+pub async fn is_sidecar_auth_key_rejected(instance_id: &str) -> bool {
+    is_auth_key_rejected(&sidecar_container_name(instance_id)).await
+}
+
+/// Same check for the exit node.
+pub async fn is_exit_node_auth_key_rejected() -> bool {
+    is_auth_key_rejected(EXIT_NODE_CONTAINER).await
+}
+
+async fn is_auth_key_rejected(container: &str) -> bool {
+    let state = tokio::process::Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Status}}", container])
+        .output()
+        .await;
+    let looping = matches!(&state, Ok(o) if matches!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "running" | "restarting"
+    ));
+    if !looping {
+        return false;
+    }
+    // containerboot logs to stderr; `output()` captures both streams. One
+    // failed boot logs ~80 lines, so 500 spans several attempts. The env (and
+    // so the key) is fixed for the container's life, so older hits still hold.
+    // Logs first: a healthy sidecar never matches, so it skips the exec.
+    let Ok(out) = tokio::process::Command::new("docker")
+        .args(["logs", "--tail", "500", container])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    out.status.success()
+        && (logs_show_auth_key_rejected(&String::from_utf8_lossy(&out.stderr))
+            || logs_show_auth_key_rejected(&String::from_utf8_lossy(&out.stdout)))
+        && !is_container_serving(container).await
 }
 
 /// Wait for the sidecar's Tailscale daemon to be running, then re-apply the
@@ -1884,6 +1955,29 @@ networks:
     network_mode: host
 "#;
         assert!(main_service_uses_host_network(yaml2));
+    }
+
+    #[test]
+    fn auth_key_rejection_is_read_from_containerboot_logs() {
+        let rejected = "boot: Running 'tailscale up'\n\
+            backend error: invalid key: API key does not exist\n\
+            boot: failed to auth tailscale: tailscale up failed: exit status 1\n";
+        assert!(logs_show_auth_key_rejected(rejected));
+        assert!(logs_show_auth_key_rejected(
+            "health(warnable=login-state): error: You are logged out. The last login error was: invalid key: API key kAbC not valid"
+        ));
+        // Headscale refusals
+        assert!(logs_show_auth_key_rejected(
+            "backend error: register request: http 401: AuthKey expired"
+        ));
+        assert!(logs_show_auth_key_rejected(
+            "http 401: authkey already used"
+        ));
+        assert!(logs_show_auth_key_rejected("invalid pre auth key"));
+        assert!(logs_show_auth_key_rejected("AuthKey not found"));
+        assert!(!logs_show_auth_key_rejected(
+            "boot: Running 'tailscale up'\nhealth(warnable=warming-up): error: Tailscale is starting. Please wait.\n"
+        ));
     }
 
     #[test]

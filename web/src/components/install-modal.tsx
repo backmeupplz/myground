@@ -541,6 +541,9 @@ export function InstallModal({
                 App failed to start. Check logs below for details.
               </p>
             )}
+            {crashing && liveApp?.status_detail && (
+              <p class="text-xs text-red-300">{liveApp.status_detail}</p>
+            )}
 
             {instanceId && containers.length > 0 && (
               <LogViewer appId={instanceId} />

@@ -44,6 +44,9 @@ pub struct TailscaleAppInfo {
     pub url: Option<String>,
     pub sidecar_running: bool,
     pub tailscale_disabled: bool,
+    /// The control server refused the sidecar's auth key (expired or revoked),
+    /// so it cannot join until a new key is added.
+    pub auth_key_rejected: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -135,7 +138,21 @@ pub async fn tailscale_status(State(state): State<AppState>) -> Json<TailscaleSt
                 url,
                 sidecar_running,
                 tailscale_disabled: svc_state.tailscale_disabled,
+                auth_key_rejected: false,
             });
+        }
+        // A looping sidecar reads as running between restarts.
+        let suspects: Vec<usize> = (0..svcs.len())
+            .filter(|&i| svcs[i].sidecar_running && !svcs[i].tailscale_disabled)
+            .collect();
+        let rejected = futures_util::future::join_all(
+            suspects
+                .iter()
+                .map(|&i| tailscale::is_sidecar_auth_key_rejected(&svcs[i].app_id)),
+        )
+        .await;
+        for (&i, rejected) in suspects.iter().zip(rejected) {
+            svcs[i].auth_key_rejected = rejected;
         }
         svcs
     } else {
@@ -183,8 +200,13 @@ pub async fn tailscale_status(State(state): State<AppState>) -> Json<TailscaleSt
 )]
 pub async fn tailscale_config_update(
     State(state): State<AppState>,
-    Json(body): Json<TailscaleConfigRequest>,
+    Json(mut body): Json<TailscaleConfigRequest>,
 ) -> impl IntoResponse {
+    // A blank key means "keep the current one", never "write an empty one".
+    body.auth_key = body
+        .auth_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
     let existing = config::try_load_tailscale(&state.data_dir);
 
     let requested_provider = body
@@ -224,13 +246,31 @@ pub async fn tailscale_config_update(
         None
     };
 
+    let provider_changed = requested_provider.as_str() != existing.provider_name();
+    let login_server_changed = login_server.as_deref() != existing.login_server.as_deref();
+    let network_identity_changed = provider_changed || login_server_changed;
+    if body
+        .auth_key
+        .as_deref()
+        .is_some_and(|k| !is_plain_auth_key(k))
+    {
+        return action_err(
+            StatusCode::BAD_REQUEST,
+            "An auth key has only letters, digits, dashes and underscores".to_string(),
+        )
+        .into_response();
+    }
+    if let Some(key) = key_only_update(existing.enabled, network_identity_changed, &body) {
+        return match replace_auth_key(&state, key, existing.pihole_dns).await {
+            Ok(()) => action_ok("Auth key replaced".to_string()).into_response(),
+            Err(e) => action_err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        };
+    }
+
     let pihole_dns = body.pihole_dns.unwrap_or(existing.pihole_dns);
     let exit_hostname = body.exit_hostname.or(existing.exit_hostname.clone());
     let ssh_forward = body.ssh_forward.unwrap_or(existing.ssh_forward);
     // Save config (without auth_key — it's skip_serializing)
-    let provider_changed = requested_provider.as_str() != existing.provider_name();
-    let login_server_changed = login_server.as_deref() != existing.login_server.as_deref();
-    let network_identity_changed = provider_changed || login_server_changed;
     if existing.enabled && body.enabled && login_server_changed {
         return action_err(
             StatusCode::CONFLICT,
@@ -599,6 +639,70 @@ pub async fn app_tailscale_toggle(
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
+/// Tailscale (`tskey-auth-…`) and Headscale (hex or `hskey-auth-…`) keys. The
+/// key goes unquoted into `.env` files, where `$`, quotes or `#` would mangle it.
+fn is_plain_auth_key(key: &str) -> bool {
+    key.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The new key when the request only replaces the auth key of a network that
+/// is already enabled (same provider and server, no other setting). Anything
+/// else goes through the full enable path, which re-applies every app.
+fn key_only_update(
+    already_enabled: bool,
+    network_identity_changed: bool,
+    body: &TailscaleConfigRequest,
+) -> Option<&str> {
+    let key = body
+        .auth_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())?;
+    let only_key =
+        body.pihole_dns.is_none() && body.exit_hostname.is_none() && body.ssh_forward.is_none();
+    (already_enabled && body.enabled && !network_identity_changed && only_key).then_some(key)
+}
+
+/// Swap in a new auth key on a network that is already enabled (keys expire
+/// after at most 90 days). Healthy apps keep running untouched: their sidecars
+/// are already logged in and only pick the key up on their next re-create.
+/// Sidecars stuck on a refused key are re-created now with the new one.
+async fn replace_auth_key(state: &AppState, key: &str, pihole_dns: bool) -> Result<(), String> {
+    // Under the install lock so an install never reads a half-written key.
+    let _lock = state.install_lock.lock().await;
+    tailscale::write_exit_node_auth_key(&state.data_dir, key)
+        .map_err(|e| format!("Couldn't save the auth key: {e}"))?;
+    *state
+        .tailscale_key
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(key.to_string());
+    // Re-create the exit node only when it is down or stuck on the old key:
+    // re-creating a healthy one would cut a session reaching MyGround through it.
+    let exit_node = if !tailscale::is_exit_node_running().await
+        || tailscale::is_exit_node_auth_key_rejected().await
+    {
+        tailscale::ensure_exit_node(&state.data_dir, None, pihole_dns).await
+    } else {
+        Ok(())
+    };
+
+    for id in config::list_installed_apps(&state.data_dir) {
+        let env_path = config::app_dir(&state.data_dir, &id).join("ts-sidecar.env");
+        if !env_path.exists() {
+            continue;
+        }
+        if std::fs::write(&env_path, format!("TS_AUTHKEY={key}\n")).is_ok() {
+            crate::compose::restrict_file_permissions(&env_path);
+        }
+        if tailscale::is_sidecar_auth_key_rejected(&id).await {
+            regenerate_app_compose(state, &id, Some(key), false).await;
+        }
+    }
+    // Apps get the new key even when the exit node failed to come back.
+    exit_node.map_err(|e| format!("Auth key saved, but the exit node didn't restart: {e}"))
+}
+
 /// Regenerate an app's compose file with sidecar injection, then restart.
 /// When `force_recreate_sidecar` is true, the sidecar container is force-recreated
 /// and Tailscale is told to adopt the new hostname.
@@ -760,6 +864,46 @@ async fn remove_app_sidecar(state: &AppState, id: &str) {
             crate::compose::run(&compose_cmd, &svc_dir, &["up", "-d", "--remove-orphans"]).await
         {
             tracing::warn!("Compose up failed for {id}: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(json: &str) -> TailscaleConfigRequest {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn key_only_update_needs_an_enabled_network_and_nothing_else() {
+        let key_only = request(r#"{"enabled":true,"auth_key":" tskey-auth-new "}"#);
+        assert_eq!(
+            key_only_update(true, false, &key_only),
+            Some("tskey-auth-new")
+        );
+        // first enable, or switching servers, goes through the full path
+        assert_eq!(key_only_update(false, false, &key_only), None);
+        assert_eq!(key_only_update(true, true, &key_only), None);
+        // so does a key sent with another setting, or no key at all
+        let with_setting = request(r#"{"enabled":true,"auth_key":"k","ssh_forward":true}"#);
+        assert_eq!(key_only_update(true, false, &with_setting), None);
+        let blank = request(r#"{"enabled":true,"auth_key":"  "}"#);
+        assert_eq!(key_only_update(true, false, &blank), None);
+        let disable = request(r#"{"enabled":false,"auth_key":"k"}"#);
+        assert_eq!(key_only_update(true, false, &disable), None);
+    }
+
+    #[test]
+    fn auth_keys_are_plain_tokens() {
+        assert!(is_plain_auth_key("tskey-auth-kAbC123CNTRL-xYz789"));
+        assert!(is_plain_auth_key("hskey-auth-a1b2_c3"));
+        assert!(is_plain_auth_key(
+            "0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+        for bad in ["a b", "a\nTS_X=1", "a$b", "a\"b", "a#b", "a'b"] {
+            assert!(!is_plain_auth_key(bad), "{bad:?}");
         }
     }
 }
