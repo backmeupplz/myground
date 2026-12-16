@@ -29,7 +29,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 rand = "0.9"
 sysinfo = "0.34"
 bcrypt = "0.17"
-argon2 = "0.5"
+argon2 = { version = "0.5", features = ["std"] }  # std → rand_core/getrandom, for OsRng
 serde_yaml = "0.9"
 sha2 = "0.10"
 openssl = { version = "0.10", features = ["vendored"], optional = true }
