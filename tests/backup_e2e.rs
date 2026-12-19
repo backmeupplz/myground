@@ -569,7 +569,7 @@ async fn restore_db(base: &std::path::Path, snapshot_id: &str, config: &BackupCo
             "psql -U postgres -d postgres -c 'DROP DATABASE IF EXISTS appdb;'".to_string(),
         ),
     };
-    backup::restore_with_progress("r1", snapshot_id, config, &progress, Some(db), None).await;
+    backup::restore_with_progress("r1", "", snapshot_id, config, &progress, Some(db), None).await;
     let p = progress.read().unwrap()["r1"].clone();
     assert_eq!(p.status, "succeeded", "{:?}", p.log_lines);
 }

@@ -1,8 +1,14 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { render, screen, waitFor, cleanup } from "@testing-library/preact";
+import { render, screen, waitFor, cleanup, fireEvent } from "@testing-library/preact";
+import { route } from "preact-router";
 import { Dashboard } from "./dashboard";
 import type { AppInfo } from "../api";
 import { mockFetchPending } from "../test-utils";
+
+vi.mock("preact-router", async (orig) => ({
+  ...(await orig<typeof import("preact-router")>()),
+  route: vi.fn(),
+}));
 
 const mockApps: AppInfo[] = [
   {
@@ -13,6 +19,7 @@ const mockApps: AppInfo[] = [
     category: "utilities",
     installed: false,
     kept_backups: false,
+    kept_data: false,
     has_storage: false,
     backup_supported: true,
     containers: [],
@@ -44,6 +51,7 @@ const mockApps: AppInfo[] = [
     category: "files",
     installed: true,
     kept_backups: false,
+    kept_data: false,
     has_storage: false,
     backup_supported: false,
     containers: [
@@ -70,6 +78,17 @@ const mockApps: AppInfo[] = [
     storage_volumes: [],
   },
 ];
+
+/** `/api/apps` answers with `apps`; everything else (stats, health) fails. */
+function mockApi(apps: AppInfo[], available: unknown[] = []) {
+  vi.spyOn(globalThis, "fetch").mockImplementation((url) =>
+    String(url).endsWith("/api/apps")
+      ? Promise.resolve(new Response(JSON.stringify(apps)))
+      : String(url).endsWith("/api/apps/available")
+        ? Promise.resolve(new Response(JSON.stringify(available)))
+        : Promise.reject(new Error("offline")),
+  );
+}
 
 afterEach(() => {
   cleanup();
@@ -110,5 +129,36 @@ describe("Dashboard", () => {
       // Not Installed badge should not appear
       expect(screen.queryByText("Not Installed")).toBeNull();
     });
+  });
+
+  it("lists removed apps whose data is kept", async () => {
+    const apps = [{ ...mockApps[0], kept_data: true }, mockApps[1]];
+    mockApi(apps);
+    render(<Dashboard />);
+    expect(await screen.findByText("Removed apps")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Whoami" })).toBeTruthy();
+  });
+
+  it("shows no removed apps section when nothing is kept", async () => {
+    mockApi(mockApps);
+    render(<Dashboard />);
+    await screen.findByText("File Browser");
+    expect(screen.queryByText("Removed apps")).toBeNull();
+  });
+
+  it("sends the install banner to the removed instance the install picks up", async () => {
+    // File Browser is installed and a second one was removed with its data kept.
+    const kept = { ...mockApps[1], id: "filebrowser-2", installed: false, kept_data: true };
+    const available = [{
+      id: "filebrowser", name: "File Browser", description: "Files", icon: "", category: "files",
+      backup_supported: false, has_health_check: false, website: "", install_variables: [],
+      storage_volumes: [], has_storage: false,
+    }];
+    mockApi([mockApps[1], kept], available);
+    render(<Dashboard />);
+    fireEvent.click(await screen.findByText("Add App"));
+    fireEvent.click(await screen.findByText("Files"));
+    fireEvent.click(await screen.findByRole("button", { name: "Forget its data first" }));
+    expect(route).toHaveBeenCalledWith("/app/filebrowser-2");
   });
 });

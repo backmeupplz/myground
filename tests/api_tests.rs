@@ -695,6 +695,175 @@ async fn removed_app_keeps_its_snapshots_listed() {
 }
 
 #[tokio::test]
+async fn purge_forgets_a_removed_app() {
+    let (app, cookie, data_dir) = app_authed_with_dir();
+    let kept = myground::config::InstalledAppState {
+        installed: false,
+        backup_jobs: vec![myground::config::BackupJob {
+            id: "job1".to_string(),
+            destination_type: "local".to_string(),
+            ..Default::default()
+        }],
+        backup_password: Some("restic-pw".to_string()),
+        ..Default::default()
+    };
+    myground::config::save_app_state(&data_dir, "immich", &kept).unwrap();
+    let volume = data_dir.join("apps/immich/volumes/library");
+    std::fs::create_dir_all(&volume).unwrap();
+
+    let (_, apps) = get_auth(app.clone(), "/api/apps", &cookie).await;
+    let immich = apps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "immich")
+        .unwrap();
+    assert_eq!(immich["kept_data"], true);
+    assert_eq!(immich["has_backup_password"], true);
+    // The dialog copies it before the purge.
+    let (status, pw) = get_auth(app.clone(), "/api/apps/immich/backup-password", &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pw["password"], "restic-pw");
+
+    // Plain Remove of a removed app still says it isn't installed.
+    let (status, _) = delete_auth(app.clone(), "/api/apps/immich", &cookie).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(volume.exists());
+
+    let (status, json) = delete_auth(app.clone(), "/api/apps/immich?purge=true", &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(!data_dir.join("apps/immich").exists());
+    let (_, jobs) = get_auth(app.clone(), "/api/backup/jobs", &cookie).await;
+    assert!(jobs.as_array().unwrap().is_empty(), "{jobs}");
+    let (_, apps) = get_auth(app.clone(), "/api/apps", &cookie).await;
+    let immich = apps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "immich")
+        .unwrap();
+    assert_eq!(immich["kept_data"], false);
+
+    // Nothing left to purge.
+    let (status, _) = delete_auth(app, "/api/apps/immich?purge=true", &cookie).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn purge_waits_for_a_running_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.keep();
+    let state = myground::AppState::with_docker(None, data_dir.clone());
+    myground::config::save_auth_config(
+        &data_dir,
+        &myground::config::AuthConfig {
+            username: "admin".to_string(),
+            password_hash: secret_hash(),
+            cli_token_hash: None,
+            api_keys: vec![],
+        },
+    )
+    .unwrap();
+    let token = myground::auth::generate_session_token();
+    state.sessions.write().unwrap().insert(token.clone());
+    let cookie = format!("myground_session={token}");
+    myground::config::save_app_state(&data_dir, "immich", &Default::default()).unwrap();
+    state.backup_progress.write().unwrap().insert(
+        "job1".into(),
+        myground::state::BackupJobProgress {
+            job_id: "job1".into(),
+            app_id: "immich".into(),
+            status: "running".into(),
+            percent_done: 0.0,
+            seconds_remaining: None,
+            bytes_done: 0,
+            bytes_total: 0,
+            current_file: None,
+            error: None,
+            log_lines: vec![],
+            started_at: String::new(),
+        },
+    );
+    let busy = myground::config::InstalledAppState {
+        installed: true,
+        backup_jobs: vec![myground::config::BackupJob {
+            id: "job2".into(),
+            destination_type: "local".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    myground::config::save_app_state(&data_dir, "jellyfin", &busy).unwrap();
+    state.deploying.write().unwrap().insert("jellyfin".into());
+    // A restore of a removed app's snapshot holds its purge too.
+    myground::config::save_app_state(&data_dir, "paperless", &Default::default()).unwrap();
+    state.restore_progress.write().unwrap().insert(
+        "r1".into(),
+        myground::state::RestoreProgress {
+            restore_id: "r1".into(),
+            snapshot_id: "s1".into(),
+            app_id: "paperless".into(),
+            status: "running".into(),
+            phase: "restoring".into(),
+            started_at: String::new(),
+            error: None,
+            log_lines: vec![],
+        },
+    );
+    myground::config::save_app_state(&data_dir, "whoami", &Default::default()).unwrap();
+    let handle = state.clone();
+    let app = myground::build_router(state);
+    let (status, _) = delete_auth(app.clone(), "/api/apps/paperless?purge=true", &cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // A purge that runs leaves no busy mark behind.
+    let (status, _) = delete_auth(app.clone(), "/api/apps/whoami?purge=true", &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(handle.purging.read().unwrap().is_empty());
+    // While one is being deleted, no backup or deploy of it starts.
+    handle.purging.write().unwrap().insert("immich".into());
+    let (status, _) = post_auth(app.clone(), "/api/backup/run/immich", &cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = post_auth(app.clone(), "/api/apps/immich/deploy", &cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!handle.deploying.read().unwrap().contains("immich"));
+    // Nor a plain Remove, which would save its state again.
+    let (status, _) = delete_auth(app.clone(), "/api/apps/immich", &cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    handle.purging.write().unwrap().clear();
+    let (status, _) = delete_auth(app.clone(), "/api/apps/immich?purge=true", &cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = delete_auth(app.clone(), "/api/apps/jellyfin?purge=true", &cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(data_dir.join("apps/jellyfin/state.toml").exists());
+    // And no backup of it starts while it is busy (e.g. being deleted).
+    let (status, _) = post_auth(app.clone(), "/api/backup/jobs/job2/run", &cookie).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(data_dir.join("apps/immich/state.toml").exists());
+    // And no password for an app that was never there.
+    let (status, _) = get_auth(app, "/api/apps/nope/backup-password", &cookie).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_removed_instance_without_backups_still_has_a_page() {
+    let (app, cookie, data_dir) = app_authed_with_dir();
+    let kept = myground::config::InstalledAppState {
+        definition_id: Some("filebrowser".to_string()),
+        ..Default::default()
+    };
+    myground::config::save_app_state(&data_dir, "filebrowser-2", &kept).unwrap();
+    let (_, apps) = get_auth(app, "/api/apps", &cookie).await;
+    let fb = apps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "filebrowser-2")
+        .unwrap();
+    assert_eq!(fb["kept_data"], true);
+    assert_eq!(fb["installed"], false);
+}
+
+#[tokio::test]
 async fn install_backup_step_creates_only_the_picked_jobs() {
     let (app, cookie, data_dir) = app_authed_with_dir();
     mark_installed(&data_dir, "immich");

@@ -777,8 +777,13 @@ function JobSettingsDialog({
 
 // ── Copy Password Button ─────────────────────────────────────────────────────
 
-function CopyPasswordButton({ appId }: { appId: string }) {
+export function CopyPasswordButton({ appId }: { appId: string }) {
   const [state, setState] = useState<"idle" | "loading" | "copied" | "error">("idle");
+  // Shown instead when the browser can't copy (no clipboard over plain HTTP).
+  const [shown, setShown] = useState<string | null>(null);
+  if (shown) {
+    return <code class="text-xs text-gray-200 select-all break-all">{shown}</code>;
+  }
   return (
     <button
       type="button"
@@ -786,17 +791,18 @@ function CopyPasswordButton({ appId }: { appId: string }) {
       disabled={state === "loading"}
       onClick={async () => {
         setState("loading");
+        let password: string | null = null;
         try {
-          const res = await api.getBackupPassword(appId);
-          if (res.password) {
-            await navigator.clipboard.writeText(res.password);
-            setState("copied");
-            setTimeout(() => setState("idle"), 2000);
-          } else {
-            setState("error");
-            setTimeout(() => setState("idle"), 2000);
-          }
+          password = (await api.getBackupPassword(appId)).password ?? null;
+          if (!password) throw new Error("no password");
+          await navigator.clipboard.writeText(password);
+          setState("copied");
+          setTimeout(() => setState("idle"), 2000);
         } catch {
+          if (password) {
+            setShown(password);
+            return;
+          }
           setState("error");
           setTimeout(() => setState("idle"), 2000);
         }

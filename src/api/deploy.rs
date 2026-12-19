@@ -118,6 +118,14 @@ pub async fn app_deploy(
     if let Err(e) = config::validate_app_id(&id) {
         return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
+    if state
+        .purging
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&id)
+    {
+        return action_err(StatusCode::CONFLICT, format!("{id} is being deleted")).into_response();
+    }
     let guard = match state.try_ws_slot(&id) {
         Some(g) => g,
         None => {
@@ -135,14 +143,37 @@ async fn handle_deploy_stream(
     app_id: String,
     _guard: crate::state::WsGuard,
 ) {
-    // Acquire semaphore permit to limit concurrent deploys
-    let _permit = state.deploy_semaphore.acquire().await;
-
-    state
+    // Marked before waiting for a deploy slot, then checked against a purge
+    // that may have started meanwhile (a purge marks, then checks, the same way).
+    let marked = state
         .deploying
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(app_id.clone());
+    if state
+        .purging
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&app_id)
+    {
+        // Only its own mark: another deploy of it may be running.
+        if marked {
+            state
+                .deploying
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&app_id);
+        }
+        let _ = socket
+            .send(Message::Text(
+                format!("Error: {app_id} is being deleted").into(),
+            ))
+            .await;
+        return;
+    }
+
+    // Acquire semaphore permit to limit concurrent deploys
+    let _permit = state.deploy_semaphore.acquire().await;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
 
@@ -198,17 +229,42 @@ pub async fn app_deploy_background(
         return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
+    if state
+        .purging
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&id)
+    {
+        return action_err(StatusCode::CONFLICT, format!("{id} is being deleted")).into_response();
+    }
     let app_dir = config::app_dir(&state.data_dir, &id);
     if !app_dir.join("docker-compose.yml").exists() {
         return action_err(StatusCode::BAD_REQUEST, format!("App {id} not installed"))
             .into_response();
     }
 
-    state
+    let marked = state
         .deploying
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id.clone());
+    // A purge that started since the check above (it marks, then checks).
+    if state
+        .purging
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&id)
+    {
+        // Only its own mark: another deploy of it may be running.
+        if marked {
+            state
+                .deploying
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+        return action_err(StatusCode::CONFLICT, format!("{id} is being deleted")).into_response();
+    }
 
     let data_dir = state.data_dir.clone();
     let deploying = state.deploying.clone();

@@ -8,6 +8,7 @@ import {
 } from "../api";
 import { usePolling } from "../hooks/use-polling";
 import { AppCard } from "../components/app-card";
+import { route } from "preact-router";
 import { InstallModal } from "../components/install-modal";
 import { AppPicker } from "../components/app-picker";
 
@@ -105,6 +106,14 @@ export function Dashboard(_props: { path?: string }) {
   };
 
   const installed = (apps ?? []).filter((s) => s.installed);
+  const removed = (apps ?? []).filter((s) => s.kept_data);
+  // The id an install of `appId` gets: the first of appId, appId-2, ... not installed.
+  const installId = (appId: string) => {
+    const taken = new Set(installed.map((a) => a.id));
+    let id = appId;
+    for (let n = 2; taken.has(id); n++) id = `${appId}-${n}`;
+    return id;
+  };
 
   if (loading) {
     return (
@@ -140,6 +149,29 @@ export function Dashboard(_props: { path?: string }) {
         </button>
       </div>
 
+      {removed.length > 0 && (
+        <section class="max-w-6xl mx-auto mt-8">
+          <h2 class="text-sm font-medium text-gray-400 mb-2 uppercase tracking-wider">
+            Removed apps
+          </h2>
+          <p class="text-sm text-gray-500 mb-3">
+            Their data, passwords and backup jobs are kept, so installing one again
+            picks them back up. Open one to forget it for good.
+          </p>
+          <div class="flex flex-wrap gap-2">
+            {removed.map((a) => (
+              <button
+                key={a.id}
+                class="px-3 py-1.5 text-sm bg-gray-800 hover:bg-gray-700 text-gray-300 rounded"
+                onClick={() => route(`/app/${a.id}`)}
+              >
+                {a.name}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
       {showPicker && (
         <AppPicker
           onSelect={(svc) => {
@@ -159,6 +191,7 @@ export function Dashboard(_props: { path?: string }) {
           backupSupported={installTarget.backup_supported}
           installVariables={installTarget.install_variables}
           storageVolumes={installTarget.storage_volumes}
+          keptId={removed.find((a) => a.id === installId(installTarget.id))?.id}
           onClose={() => setInstallTarget(null)}
           onInstalled={refetchApps}
         />

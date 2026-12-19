@@ -424,10 +424,11 @@ fn init_job_progress(
 fn persist_job_status_running(base: &Path, app_id: &str, job_id: &str) {
     let _lock = STATE_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(mut st) = config::load_app_state(base, app_id) {
+        // A purged app's job is gone: don't bring its state back.
         if let Some(j) = st.backup_jobs.iter_mut().find(|j| j.id == job_id) {
             j.last_status = Some("running".to_string());
+            let _ = config::save_app_state(base, app_id, &st);
         }
-        let _ = config::save_app_state(base, app_id, &st);
     }
 }
 
@@ -466,12 +467,14 @@ fn persist_job_status_with_label(
     };
     let _lock = STATE_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(mut st) = config::load_app_state(base, app_id) {
-        if let Some(j) = st.backup_jobs.iter_mut().find(|j| j.id == job_id) {
-            j.last_run_at = Some(now.clone());
-            j.last_log_lines = log_lines;
-            j.last_status = Some(status.to_string());
-            j.last_error = error.map(|e| e.to_string());
-        }
+        // A purged app's job is gone: don't bring its state back.
+        let Some(j) = st.backup_jobs.iter_mut().find(|j| j.id == job_id) else {
+            return;
+        };
+        j.last_run_at = Some(now.clone());
+        j.last_log_lines = log_lines;
+        j.last_status = Some(status.to_string());
+        j.last_error = error.map(|e| e.to_string());
         // Only a successful run is a backup; a failure must not look like a fresh one.
         if status == "succeeded" {
             st.last_backup_at = Some(now);
@@ -1186,6 +1189,7 @@ async fn restore_app_database(db: &DbRestore, dump_path: &str) -> Result<(), App
 /// For db restores: extracts snapshot, imports into container.
 pub async fn restore_with_progress(
     restore_id: &str,
+    app_id: &str,
     snapshot_id: &str,
     config: &BackupConfig,
     progress_map: &Arc<RwLock<HashMap<String, RestoreProgress>>>,
@@ -1194,7 +1198,6 @@ pub async fn restore_with_progress(
 ) {
     // Init progress entry
     {
-        let app_id = ""; // Will be set by caller context if needed
         let mut map = progress_map.write().unwrap_or_else(|e| e.into_inner());
         map.insert(
             restore_id.to_string(),
@@ -1702,6 +1705,16 @@ mod tests {
             .find(|j| j.id == "job1")
             .unwrap();
         assert_eq!(j.last_status.as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn persist_job_status_does_not_bring_back_a_purged_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let progress_map = Arc::new(RwLock::new(HashMap::new()));
+        persist_job_status_running(base, "gone", "job1");
+        persist_job_status(base, "gone", "job1", None, &progress_map);
+        assert!(!config::app_dir(base, "gone").exists());
     }
 
     #[test]

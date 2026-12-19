@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "preact/hooks";
+import { route } from "preact-router";
 import {
   api,
   generatePassword,
@@ -30,6 +31,8 @@ interface Props {
   backupSupported: boolean;
   installVariables: InstallVariable[];
   storageVolumes: StorageVolumeInfo[];
+  /** The id of the removed instance this install picks back up, if any. */
+  keptId?: string;
   onClose: () => void;
   onInstalled: () => void;
 }
@@ -59,6 +62,7 @@ export function InstallModal({
   backupSupported,
   installVariables,
   storageVolumes,
+  keptId,
   onClose,
   onInstalled,
 }: Props) {
@@ -250,6 +254,26 @@ export function InstallModal({
             </button>
           )}
         </div>
+
+        {keptId && !["installing", "deploying", "starting"].includes(step) && (
+          <div class="mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-sm text-amber-200">
+            <p>
+              MyGround kept {appName}'s data, passwords and backup jobs when it
+              was removed, and installing it again picks them back up. To start
+              fresh instead, forget them on its page first.
+            </p>
+            <button
+              type="button"
+              class="mt-2 text-amber-300 hover:text-amber-100 underline"
+              onClick={() => {
+                onClose();
+                route(`/app/${keptId}`);
+              }}
+            >
+              Forget its data first
+            </button>
+          </div>
+        )}
 
         {/* Step: Path picker */}
         {step === "pick-path" && (() => {

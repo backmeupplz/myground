@@ -569,7 +569,7 @@
 <ul>
   <li><strong>Start / Stop</strong> — Toggle the app's containers</li>
   <li><strong>Manage</strong> — View logs, storage, backup config, health status</li>
-  <li><strong>Remove</strong> — Stop the app and delete its containers. Its data files, passwords, storage folders and backup jobs are kept, so installing it again picks up its old data and its snapshots stay on the Backups page</li>
+  <li><strong>Remove</strong> — Stop the app and delete its containers. Its data files, passwords, storage folders and backup jobs are kept, so installing it again picks up its old data and its snapshots stay on the Backups page. To start fresh instead, tick <strong>Delete its data and backup settings too</strong> when you remove it, or pick it under <strong>Removed apps</strong> on the dashboard and click <strong>Forget</strong>. That deletes its data in MyGround's folders, its saved passwords and its backup jobs. Folders you picked for its data yourself stay where they are, and so does a default folder it may have used before you moved its data or changed the default location. The result names every folder it deleted or left in place. Nothing is deleted while another app uses one of its folders, while deleting them would delete a backup repository (its own or another app's), or while MyGround is installing it, backing it up or restoring it (<code>--purge</code> can't see a backup the running server is making, so use it when none is). Its snapshots stay in your backup repositories but can't be read without its backup password, so the dialog lets you copy it first (the CLI prints it). Keep it if you install the app again and back it up to the same place, since that repository still uses the old password</li>
   <li><strong>Rename</strong> — Change the display name</li>
   <li><strong>Open</strong> — Access the app's web UI (via LAN, Tailscale, or Cloudflare)</li>
 </ul>
@@ -579,6 +579,7 @@
 <span class="prompt">$</span> myground app start immich
 <span class="prompt">$</span> myground app stop immich
 <span class="prompt">$</span> myground app remove immich
+<span class="prompt">$</span> myground app remove immich --purge
 <span class="prompt">$</span> myground app list</code></pre>
 
 <p>The CLI fills each install variable you don't pass with <code>--var KEY=VALUE</code> from its default, generates and prints any password, and stops with a list of the variables it still needs.</p>
@@ -659,7 +660,7 @@
 
 <p>Restore progress (extracting, importing) is shown in real-time.</p>
 
-<p><strong>Bringing back a removed app:</strong> removing an app keeps its backup jobs and backup password, so its snapshots stay on the Backups page. Install the app again (it reuses its old passwords, storage folders and backup jobs), restore its file snapshots to their original locations, then restore its database snapshot. For Immich, that brings back the same accounts, photos and albums.</p>
+<p><strong>Bringing back a removed app:</strong> removing an app keeps its backup jobs and backup password, so its snapshots stay on the Backups page. Install the app again (it reuses its old passwords, storage folders and backup jobs), restore its file snapshots to their original locations, then restore its database snapshot. For Immich, that brings back the same accounts, photos and albums. Once an app is forgotten (<code>--purge</code>), its jobs and backup password are gone, so keep a copy of the password if you may still need its snapshots.</p>
 
 <p>CLI restore:</p>
 <pre><code><span class="prompt">$</span> myground backup snapshots
@@ -772,12 +773,13 @@
 <span class="prompt">$</span> myground logout                         <span class="comment"># Remove session</span>
 
 <span class="comment"># Apps</span>
-<span class="prompt">$</span> myground app list                       <span class="comment"># List all apps with status</span>
+<span class="prompt">$</span> myground app list                       <span class="comment"># List all apps with status (removed ones: "data kept")</span>
 <span class="prompt">$</span> myground app install <span class="val">jellyfin</span>           <span class="comment"># Install an app</span>
 <span class="prompt">$</span> myground app install <span class="val">groceries</span> <span class="flag">--var</span> <span class="val">GROCERIES_ADMIN_USER=me</span>  <span class="comment"># Set an install variable</span>
 <span class="prompt">$</span> myground app start <span class="val">jellyfin</span>             <span class="comment"># Start app containers</span>
 <span class="prompt">$</span> myground app stop <span class="val">jellyfin</span>              <span class="comment"># Stop app containers</span>
 <span class="prompt">$</span> myground app remove <span class="val">jellyfin</span>            <span class="comment"># Remove app (keeps data and backups)</span>
+<span class="prompt">$</span> myground app remove <span class="val">jellyfin</span> <span class="flag">--purge</span>    <span class="comment"># Also delete its data, passwords and backup jobs</span>
 
 <span class="comment"># Backups</span>
 <span class="prompt">$</span> myground backup configure <span class="val">REPO</span> <span class="val">PASSWORD</span> <span class="comment"># Set backup destination</span>

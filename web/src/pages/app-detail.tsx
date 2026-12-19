@@ -18,7 +18,7 @@ import { PathPicker } from "../components/path-picker";
 import { LogViewer } from "../components/log-viewer";
 import { StorageRow } from "../components/storage-row";
 import { ConfigRow } from "../components/config-row";
-import { AppBackupJobs } from "../components/app-backup-jobs";
+import { AppBackupJobs, CopyPasswordButton } from "../components/app-backup-jobs";
 import { InstallModal } from "../components/install-modal";
 import { HostnameEditor } from "../components/hostname-editor";
 import { VpnConfigForm } from "../components/vpn-config-form";
@@ -77,6 +77,13 @@ export function AppDetail({ id }: Props) {
   const [app, loading, fetchApp] = usePolling<AppInfo | null>(fetcher);
   const [acting, setActing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [purge, setPurge] = useState(false);
+  const [purgeResult, setPurgeResult] = useState<string | null>(null);
+  const [purgeError, setPurgeError] = useState<string | null>(null);
+  useEffect(() => {
+    setPurgeResult(null);
+    setPurgeError(null);
+  }, [id]);
   const [removing, setRemoving] = useState(false);
   const [removeStatus, setRemoveStatus] = useState("");
   const [editingName, setEditingName] = useState(false);
@@ -228,14 +235,37 @@ export function AppDetail({ id }: Props) {
   const handleRemove = async () => {
     if (!id) return;
     setRemoving(true);
-    setRemoveStatus("Stopping containers...");
+    setPurgeError(null);
     try {
-      await api.stopApp(id).catch((e) => console.warn("Failed to stop app:", e));
-      setRemoveStatus("Removing containers and volumes...");
-      await api.removeApp(id);
+      // A purge stops the app itself, and only once nothing stands in its way.
+      if (!purge) {
+        setRemoveStatus("Stopping containers...");
+        await api.stopApp(id).catch((e) => console.warn("Failed to stop app:", e));
+      }
+      setRemoveStatus(purge ? "Deleting its data..." : "Removing containers...");
+      const res = await api.removeApp(id, purge);
+      if (purge) {
+        // Stay and say what was left in place.
+        setPurgeResult(res.message);
+        setRemoving(false);
+        setRemoveStatus("");
+        setConfirmRemove(false);
+        setPurge(false);
+        fetchApp();
+        return;
+      }
       setRemoveStatus("Done!");
       setTimeout(() => route("/"), 500);
     } catch (e) {
+      if (purge) {
+        // Keep the reason on screen, and show what is left: an installed app
+        // may already be removed, or some of its folders deleted.
+        setPurgeError(e instanceof Error ? e.message : "Delete failed");
+        setRemoving(false);
+        setRemoveStatus("");
+        fetchApp();
+        return;
+      }
       setRemoveStatus(`Error: ${e instanceof Error ? e.message : "Remove failed"}`);
       setTimeout(() => {
         setRemoving(false);
@@ -252,10 +282,16 @@ export function AppDetail({ id }: Props) {
     );
   }
 
+  const purgeBanner = purgeResult && (
+    <p role="status" class="text-sm text-green-300 bg-green-500/10 rounded-lg p-3">
+      {purgeResult}
+    </p>
+  );
+
   if (!app) {
     return (
       <div class="flex-1 flex items-center justify-center">
-        <p class="text-gray-500">App not found.</p>
+        {purgeBanner || <p class="text-gray-500">App not found.</p>}
       </div>
     );
   }
@@ -264,6 +300,8 @@ export function AppDetail({ id }: Props) {
 
   return (
     <div class="flex-1 px-3 sm:px-6 py-4 sm:py-6 max-w-4xl mx-auto w-full space-y-4 sm:space-y-6">
+      {purgeBanner}
+
       {/* Header */}
       <div class="flex items-center justify-between flex-wrap gap-4">
         <div>
@@ -311,7 +349,10 @@ export function AppDetail({ id }: Props) {
           {!app.installed && (
             <button
               class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-sm rounded"
-              onClick={() => setShowInstallModal(true)}
+              onClick={() => {
+                setPurgeResult(null);
+                setShowInstallModal(true);
+              }}
             >
               Install
             </button>
@@ -1001,7 +1042,7 @@ export function AppDetail({ id }: Props) {
       )}
 
       {/* Danger Zone */}
-      {app.installed && (
+      {(app.installed || app.kept_data) && (
         <section>
           <h2 class="text-sm font-medium text-gray-400 mb-3 uppercase tracking-wider">
             Danger Zone
@@ -1020,21 +1061,38 @@ export function AppDetail({ id }: Props) {
                 </span>
               </div>
             ) : (
+              <div class="space-y-3">
               <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
-                  <h3 class="text-gray-200 font-medium">Remove App</h3>
-                  <p class="text-sm text-gray-400 mt-1">
-                    Stops the app and removes its containers. Its data files,
-                    passwords and backups are kept, so you can install it again
-                    or restore it from the Backups page.
-                  </p>
+                  {app.installed ? (
+                    <>
+                      <h3 class="text-gray-200 font-medium">Remove App</h3>
+                      <p class="text-sm text-gray-400 mt-1">
+                        Stops the app and removes its containers. Its data
+                        files, passwords and backups are kept, so you can
+                        install it again or restore it from the Backups page.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <h3 class="text-gray-200 font-medium">Forget This App</h3>
+                      <p class="text-sm text-gray-400 mt-1">
+                        This app was removed, but its data files, passwords and
+                        backup jobs were kept, so installing it again picks them
+                        back up. Forget it to delete them and start fresh.
+                      </p>
+                    </>
+                  )}
                 </div>
                 {!confirmRemove ? (
                   <button
                     class="px-4 py-2 bg-red-600/80 hover:bg-red-500 text-white text-sm rounded shrink-0 self-start sm:self-auto"
-                    onClick={() => setConfirmRemove(true)}
+                    onClick={() => {
+                      setPurge(!app.installed);
+                      setConfirmRemove(true);
+                    }}
                   >
-                    Remove
+                    {app.installed ? "Remove" : "Forget"}
                   </button>
                 ) : (
                   <div class="flex gap-2 shrink-0">
@@ -1046,12 +1104,34 @@ export function AppDetail({ id }: Props) {
                     </button>
                     <button
                       class="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-gray-300 text-sm rounded"
-                      onClick={() => setConfirmRemove(false)}
+                      onClick={() => {
+                        setConfirmRemove(false);
+                        setPurgeError(null);
+                      }}
                     >
                       Cancel
                     </button>
                   </div>
                 )}
+              </div>
+              {confirmRemove && app.installed && (
+                <label class="flex items-center gap-2 text-sm text-gray-300">
+                  <input
+                    type="checkbox"
+                    checked={purge}
+                    onChange={(e) => setPurge((e.target as HTMLInputElement).checked)}
+                  />
+                  Delete its data and backup settings too
+                </label>
+              )}
+              {confirmRemove && purge && id && (
+                <PurgeWarning appId={id} hasBackupPassword={app.has_backup_password} />
+              )}
+              {purgeError && (
+                <p role="alert" class="text-sm text-red-400">
+                  {purgeError}
+                </p>
+              )}
               </div>
             )}
           </div>
@@ -1068,6 +1148,7 @@ export function AppDetail({ id }: Props) {
           backupSupported={app.backup_supported}
           installVariables={app.install_variables}
           storageVolumes={app.storage_volumes}
+          keptId={app.kept_data ? app.id : undefined}
           onClose={() => setShowInstallModal(false)}
           onInstalled={() => {
             setShowInstallModal(false);
@@ -1075,6 +1156,36 @@ export function AppDetail({ id }: Props) {
           }}
         />
       )}
+    </div>
+  );
+}
+
+/** What a purge deletes and what it can't take back. */
+function PurgeWarning({ appId, hasBackupPassword }: { appId: string; hasBackupPassword: boolean }) {
+  return (
+    <div class="text-sm text-red-300 bg-red-500/10 rounded p-3 space-y-2">
+      <p>
+        This deletes its data in MyGround's folders, its saved passwords and its
+        backup jobs, and can't be undone. Folders you picked for its data
+        yourself stay where they are.
+      </p>
+      <div class="flex items-start justify-between gap-3">
+        {hasBackupPassword ? (
+          <p>
+            Its snapshots stay in your backup repositories, but they can't be
+            read without its backup password, which is deleted too. Copy it
+            first if you may need them, along with any password you set on one
+            of its backup jobs yourself. If you install it again and back it up to
+            the same place, those backups need this password too.
+          </p>
+        ) : (
+          <p>
+            Any snapshots of it stay in your backup repositories and still need
+            the backup password they were made with.
+          </p>
+        )}
+        {hasBackupPassword && <CopyPasswordButton appId={appId} />}
+      </div>
     </div>
   );
 }

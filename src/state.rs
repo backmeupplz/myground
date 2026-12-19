@@ -105,6 +105,9 @@ pub struct AppState {
     pub ws_connections: Arc<RwLock<HashMap<String, Arc<AtomicUsize>>>>,
     /// App IDs currently being deployed (pull + up).
     pub deploying: Arc<RwLock<HashSet<String>>>,
+    /// Apps whose data is being deleted (Forget): no backup, restore or
+    /// deploy of them starts meanwhile.
+    pub purging: Arc<RwLock<HashSet<String>>>,
     /// Limits concurrent deploy operations to avoid overwhelming Docker.
     pub deploy_semaphore: Arc<Semaphore>,
     /// Serialises app install operations to prevent port-allocation races.
@@ -313,6 +316,7 @@ impl AppState {
             setup_lock: Arc::new(Mutex::new(())),
             ws_connections: Arc::new(RwLock::new(HashMap::new())),
             deploying: Arc::new(RwLock::new(HashSet::new())),
+            purging: Arc::new(RwLock::new(HashSet::new())),
             deploy_semaphore: Arc::new(Semaphore::new(5)),
             install_lock: Arc::new(Mutex::new(())),
             cloudflare_setup_progress: Arc::new(RwLock::new(None)),
@@ -335,6 +339,7 @@ impl AppState {
             setup_lock: Arc::new(Mutex::new(())),
             ws_connections: Arc::new(RwLock::new(HashMap::new())),
             deploying: Arc::new(RwLock::new(HashSet::new())),
+            purging: Arc::new(RwLock::new(HashSet::new())),
             deploy_semaphore: Arc::new(Semaphore::new(5)),
             install_lock: Arc::new(Mutex::new(())),
             cloudflare_setup_progress: Arc::new(RwLock::new(None)),

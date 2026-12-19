@@ -16,6 +16,7 @@ const baseApp: AppInfo = {
   category: "utilities",
   installed: false,
   kept_backups: false,
+  kept_data: false,
   has_storage: false,
   backup_supported: true,
   containers: [],

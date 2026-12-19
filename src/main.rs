@@ -122,6 +122,10 @@ enum AppAction {
     Remove {
         /// App ID
         id: String,
+        /// Also delete its data, passwords and backup jobs, so a reinstall
+        /// starts fresh (works on an app that was already removed)
+        #[arg(long)]
+        purge: bool,
     },
 }
 
@@ -381,14 +385,25 @@ async fn main() {
                     run_app_action(&id, "stop", myground::apps::stop_app(&state.data_dir, &id))
                         .await;
                 }
-                AppAction::Remove { id } => {
+                AppAction::Remove { id, purge: false } => {
                     require_cli_auth(&state, cli_user, cli_pass, cli_api_key.as_deref());
+                    if myground::config::load_existing_app_state(&state.data_dir, &id)
+                        .is_ok_and(|s| !s.installed)
+                    {
+                        fatal(format!(
+                            "{id} is already removed; its data is kept. To delete it too: myground app remove {id} --purge"
+                        ));
+                    }
                     run_app_action(
                         &id,
                         "remove",
                         myground::apps::remove_app(&state.data_dir, &id),
                     )
                     .await;
+                }
+                AppAction::Remove { id, purge: true } => {
+                    require_cli_auth(&state, cli_user, cli_pass, cli_api_key.as_deref());
+                    cmd_app_purge(&state, &id).await;
                 }
             }
         }
@@ -503,10 +518,26 @@ async fn cmd_app_list(state: &myground::AppState) {
     );
     println!("{}", "-".repeat(57));
 
-    let mut apps: Vec<_> = state.registry.iter().collect();
-    apps.sort_by_key(|(id, _)| (*id).clone());
+    // Removed apps whose data is kept: `app remove <id> --purge` deletes it.
+    let removed: Vec<(String, String)> = myground::config::list_app_states(&state.data_dir)
+        .into_iter()
+        .filter(|(_, st)| !st.installed)
+        .map(|(id, st)| (id, st.definition_id.unwrap_or_default()))
+        .collect();
+    let mut apps: Vec<_> = state
+        .registry
+        .iter()
+        .map(|(id, def)| (id.clone(), def))
+        .collect();
+    for (id, def_id) in &removed {
+        if let (false, Some(def)) = (state.registry.contains_key(id), state.registry.get(def_id)) {
+            apps.push((id.clone(), def));
+        }
+    }
+    apps.sort_by_key(|(id, _)| id.clone());
 
     for (id, def) in apps {
+        let id = &id;
         let is_installed = installed.contains(id);
         let status = if let Some(containers) = container_map.get(id.as_str()) {
             containers
@@ -523,7 +554,13 @@ async fn cmd_app_list(state: &myground::AppState) {
             "{:<15} {:<20} {:<12} {:<10}",
             id,
             def.metadata.name,
-            if is_installed { "yes" } else { "no" },
+            if is_installed {
+                "yes"
+            } else if removed.iter().any(|(r, _)| r == id) {
+                "data kept"
+            } else {
+                "no"
+            },
             status
         );
     }
@@ -602,15 +639,36 @@ async fn run_app_action(
     verb: &str,
     action: impl std::future::Future<Output = Result<(), myground::error::AppError>>,
 ) {
-    let verb_ing = match verb {
-        "stop" => "Stopping",
-        "remove" => "Removing",
-        _ => "Starting",
+    let (verb_ing, verb_ed) = match verb {
+        "stop" => ("Stopping", "stopped"),
+        "remove" => ("Removing", "removed"),
+        _ => ("Starting", "started"),
     };
     println!("{verb_ing} {id}...");
     match action.await {
-        Ok(()) => println!("App {id} {verb}ed."),
+        Ok(()) => println!("App {id} {verb_ed}."),
         Err(e) => fatal(format!("Failed to {verb} {id}: {e}")),
+    }
+}
+
+async fn cmd_app_purge(state: &myground::AppState, id: &str) {
+    println!("Deleting {id} and its data...");
+    let purged = match myground::apps::purge_app(&state.data_dir, &state.registry, id).await {
+        Ok(p) => p,
+        Err(e) => fatal(format!("Failed to delete {id}: {e}")),
+    };
+    println!("App {id} and its data, passwords and backup jobs deleted.");
+    for folder in &purged.deleted_folders {
+        println!("Deleted: {folder}");
+    }
+    for folder in &purged.kept_folders {
+        println!("Left in place: {folder}");
+    }
+    if !purged.backup_passwords.is_empty() {
+        println!(
+            "Its snapshots stay in the backup repositories but can't be read without its backup password, and backups of a reinstall to the same place need it too. Keep it: {}",
+            purged.backup_passwords.join(", ")
+        );
     }
 }
 

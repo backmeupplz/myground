@@ -101,10 +101,23 @@ pub async fn backup_init(State(state): State<AppState>) -> impl IntoResponse {
 pub async fn backup_run_all(State(state): State<AppState>) -> impl IntoResponse {
     let global_config = config::load_global_config(&state.data_dir).unwrap_or_default();
 
-    match backup::backup_all(&state.data_dir, &state.registry, &global_config).await {
-        Ok(results) => Json(results).into_response(),
-        Err(e) => action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    // `backup::backup_all`, minus apps being deleted.
+    let mut results = Vec::new();
+    for app_id in config::list_installed_apps(&state.data_dir) {
+        if state
+            .purging
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&app_id)
+        {
+            continue;
+        }
+        match backup::backup_app(&state.data_dir, &app_id, &state.registry, &global_config).await {
+            Ok(r) => results.extend(r),
+            Err(e) => return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        }
     }
+    Json(results).into_response()
 }
 
 #[utoipa::path(
@@ -123,6 +136,13 @@ pub async fn backup_run_app(
 ) -> impl IntoResponse {
     if let Err(e) = config::validate_app_id(&id) {
         return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    if is_busy(&state, &id) {
+        return action_err(
+            StatusCode::CONFLICT,
+            format!("{id} is busy, try again soon"),
+        )
+        .into_response();
     }
 
     let global_config = config::load_global_config(&state.data_dir).unwrap_or_default();
@@ -219,6 +239,19 @@ pub async fn backup_restore(
         Ok(l) => l,
         Err(r) => return r,
     };
+    // Not into an app that is being installed or deleted.
+    if let Some(app_id) = lookup
+        .tags
+        .iter()
+        .filter_map(|t| t.split_once('/').map(|(a, _)| a))
+        .find(|a| is_busy(&state, a))
+    {
+        return action_err(
+            StatusCode::CONFLICT,
+            format!("{app_id} is busy, try again soon"),
+        )
+        .into_response();
+    }
 
     // Check if this snapshot is a database dump by parsing tags
     let db_restore_info = 'db: {
@@ -281,10 +314,17 @@ pub async fn backup_restore(
     let snapshot_id_owned = snapshot_id.clone();
     let config_owned = lookup.config.clone();
     let restore_id_clone = restore_id.clone();
+    // The app it belongs to (tags are `<app id>/<volume>`), so a purge of it waits.
+    let app_id = lookup
+        .tags
+        .iter()
+        .find_map(|t| t.split_once('/').map(|(a, _)| a.to_string()))
+        .unwrap_or_default();
 
     tokio::spawn(async move {
         backup::restore_with_progress(
             &restore_id_clone,
+            &app_id,
             &snapshot_id_owned,
             &config_owned,
             &progress,
@@ -303,6 +343,15 @@ pub async fn backup_restore(
 }
 
 // ── Snapshot detail ─────────────────────────────────────────────────────
+
+/// Being deployed or deleted.
+pub fn is_busy(state: &AppState, app_id: &str) -> bool {
+    [&state.deploying, &state.purging].iter().any(|set| {
+        set.read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(app_id)
+    })
+}
 
 /// Result from find_config_for_snapshot: config + snapshot tags.
 struct SnapshotLookup {
@@ -707,6 +756,13 @@ pub async fn backup_jobs_run(
         Some(id) => id,
         None => return action_err(StatusCode::NOT_FOUND, "Job not found").into_response(),
     };
+    if is_busy(&state, &app_id) {
+        return action_err(
+            StatusCode::CONFLICT,
+            format!("{app_id} is busy, try again soon"),
+        )
+        .into_response();
+    }
 
     // Skip if already running
     {

@@ -116,7 +116,7 @@ pub async fn check_app_update(
     };
 
     // Update app state
-    let mut svc_state = config::load_app_state(data_dir, app_id)?;
+    let mut svc_state = config::load_existing_app_state(data_dir, app_id)?;
     svc_state.update_available = has_update;
     svc_state.latest_image_digest = if has_update { Some(new_digest) } else { None };
     svc_state.last_update_check = Some(chrono::Utc::now().to_rfc3339());
@@ -240,6 +240,8 @@ pub async fn update_app_streaming(
                 svc_state.latest_image_digest = None;
                 svc_state.update_available = false;
                 svc_state.last_update_check = Some(chrono::Utc::now().to_rfc3339());
+                // Not over a purge that happened meanwhile.
+                config::load_existing_app_state(data_dir, app_id)?;
                 config::save_app_state(data_dir, app_id, &svc_state)?;
             }
         }

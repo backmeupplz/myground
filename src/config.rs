@@ -630,6 +630,15 @@ pub fn load_app_state(base: &Path, app_id: &str) -> Result<InstalledAppState, Ap
     }
 }
 
+/// An app's state, or an error when it has none (it was purged): for code that
+/// updates a state and must not bring a purged one back.
+pub fn load_existing_app_state(base: &Path, app_id: &str) -> Result<InstalledAppState, AppError> {
+    if !app_dir(base, app_id).join("state.toml").exists() {
+        return Err(AppError::NotInstalled(app_id.to_string()));
+    }
+    load_app_state(base, app_id)
+}
+
 /// Write an app's state.
 pub fn save_app_state(
     base: &Path,
@@ -667,7 +676,8 @@ pub fn list_apps_with_backups(base: &Path) -> Vec<(String, InstalledAppState)> {
         .collect()
 }
 
-fn list_app_states(base: &Path) -> Vec<(String, InstalledAppState)> {
+/// Every app with a state, installed or removed.
+pub fn list_app_states(base: &Path) -> Vec<(String, InstalledAppState)> {
     let apps_dir = base.join("apps");
     let Ok(entries) = std::fs::read_dir(apps_dir) else {
         return Vec::new();

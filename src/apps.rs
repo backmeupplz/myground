@@ -879,6 +879,15 @@ pub fn install_app_setup(
     display_name: Option<&str>,
     tailscale_auth_key: Option<&str>,
 ) -> Result<InstallResult, AppError> {
+    // A removed instance (e.g. filebrowser-2) is installed again under its own id.
+    let kept_instance = config::load_app_state(base, app_id)
+        .ok()
+        .filter(|s| !s.installed && !registry.contains_key(app_id))
+        .and_then(|s| s.definition_id);
+    let (app_id, instance_id) = match kept_instance.as_deref() {
+        Some(def_id) => (def_id, Some(app_id.to_string())),
+        None => (app_id, None),
+    };
     let def = registry
         .get(app_id)
         .ok_or_else(|| AppError::NotFound(app_id.to_string()))?;
@@ -891,7 +900,10 @@ pub fn install_app_setup(
         )));
     }
 
-    let instance_id = resolve_instance_id(base, app_id)?;
+    let instance_id = match instance_id {
+        Some(id) => id,
+        None => resolve_instance_id(base, app_id)?,
+    };
     let port = allocate_port(base)?;
 
     // A removed app keeps its state: reuse its env, storage paths and backups.
@@ -1190,6 +1202,11 @@ pub async fn remove_app(base: &Path, app_id: &str) -> Result<(), AppError> {
         }
     }
 
+    // A backup may have written its status since the state was read.
+    let _lock = crate::backup::STATE_PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let state = config::load_app_state(base, app_id).unwrap_or(state);
     keep_removed_app(base, app_id, state)
 }
 
@@ -1219,7 +1236,350 @@ fn keep_removed_app(
     state.installed = false;
     state.port = None;
     state.domain = None;
+    // A removed app's backups aren't scheduled or recovered, so a "running"
+    // left now would block Forget for good. A backup still finishing (its
+    // restic container outlives `compose down`) overwrites this when done.
+    for job in &mut state.backup_jobs {
+        if job.last_status.as_deref() == Some("running") {
+            job.last_status = Some("failed".to_string());
+            job.last_error = Some("Interrupted (app removed)".to_string());
+        }
+    }
     config::save_app_state(base, app_id, &state)
+}
+
+/// What [`purge_app`] left behind.
+#[derive(Debug, Default)]
+pub struct Purged {
+    /// Its storage folders left in place: picked by the user, its old default
+    /// folder after a move, or one holding a folder of the user's.
+    pub kept_folders: Vec<String>,
+    /// Its folders in the default storage location (outside its app folder),
+    /// deleted with it.
+    pub deleted_folders: Vec<String>,
+    /// The backup passwords the app's snapshots were encrypted with: they
+    /// can't be read without them now.
+    pub backup_passwords: Vec<String>,
+}
+
+/// Forget an app: remove it if it is installed, then delete everything Remove
+/// keeps (state with its passwords and backup jobs, and its data in MyGround's
+/// folders), so a reinstall starts fresh. Folders the user picked for its data
+/// are left in place; snapshots in the backup repositories are not touched.
+pub async fn purge_app(
+    base: &Path,
+    registry: &HashMap<String, AppDefinition>,
+    app_id: &str,
+) -> Result<Purged, AppError> {
+    config::validate_app_id(app_id)?;
+    let svc_dir = config::app_dir(base, app_id);
+    let state_path = svc_dir.join("state.toml");
+    if !state_path.exists() {
+        return Err(AppError::NotInstalled(app_id.to_string()));
+    }
+    // It may hold the only copy of the backup password, so it isn't deleted unseen.
+    let st = config::load_app_state(base, app_id).map_err(|e| {
+        AppError::Invalid(format!(
+            "{app_id}'s saved settings can't be read ({e}), so nothing was deleted. \
+             {} may hold the only copy of its backup password: fix it, or keep a \
+             copy before deleting it yourself.",
+            state_path.display()
+        ))
+    })?;
+
+    // A running backup reads the folders a purge deletes. (A server crash
+    // leaves "running" until the next start marks it failed; Remove clears it.)
+    if st.installed
+        && st
+            .backup_jobs
+            .iter()
+            .any(|j| j.last_status.as_deref() == Some("running"))
+    {
+        return Err(AppError::Invalid(format!(
+            "A backup of {app_id} is running, so nothing was deleted. Try again once it's done \
+             (if MyGround stopped during a backup, start it and let the backup it resumes finish)."
+        )));
+    }
+
+    // Folders are compared through symlinks where they exist.
+    let canon = |p: std::path::PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let norm = |p: &str| {
+        let p = config::expand_tilde(p).replace("//", "/");
+        canon(std::path::PathBuf::from(p.trim_end_matches('/')))
+    };
+
+    // Its data in MyGround's folders goes; folders the user picked stay.
+    let mut purged = Purged::default();
+    let mut doomed = Vec::new();
+    let def_id = st.definition_id.as_deref().unwrap_or(app_id);
+    let global = config::load_global_config(base).unwrap_or_default();
+    let def = registry.get(def_id);
+    if def.is_none() {
+        // No longer in the catalogue: its folders can't be told apart, so all stay.
+        purged.kept_folders = st
+            .storage_paths
+            .values()
+            .map(|p| p.trim_end_matches('/').to_string())
+            .filter(|p| !Path::new(p).starts_with(&svc_dir))
+            .collect();
+    }
+    if let Some(def) = def {
+        let paths = config::resolve_storage_paths(base, app_id, def, &global, &st);
+        let defaults =
+            config::resolve_storage_paths(base, app_id, def, &global, &Default::default());
+        for vol in &def.storage {
+            let key = format!("STORAGE_{}", vol.name);
+            let trim = |p: &String| std::path::PathBuf::from(p.trim_end_matches('/'));
+            let (Some(path), Some(default)) = (paths.get(&key), defaults.get(&key)) else {
+                continue;
+            };
+            let (path, default) = (trim(path), trim(default));
+            let outside = |p: &std::path::PathBuf| !p.starts_with(&svc_dir);
+            if path == default {
+                // `<default storage path>/<app id>/<volume>`: MyGround's own.
+                if outside(&default) {
+                    doomed.push(default);
+                }
+                continue;
+            }
+            // Named differently from the default, it was picked: it stays,
+            // even when a symlink makes it the same place.
+            if outside(&path) {
+                purged
+                    .kept_folders
+                    .push(path.to_string_lossy().into_owned());
+            }
+            // Its default folder may hold what it had before it was moved (a
+            // reinstall with defaults would pick that up), or be someone
+            // else's: it stays, and is named.
+            let (cpath, cdefault) = (canon(path.clone()), canon(default.clone()));
+            let overlaps = cpath.starts_with(&cdefault) || cdefault.starts_with(&cpath);
+            if outside(&default) && default.exists() && !overlaps {
+                purged
+                    .kept_folders
+                    .push(default.to_string_lossy().into_owned());
+            }
+        }
+        // Folders of volumes the catalogue no longer has stay, and are named.
+        for (name, p) in &st.storage_paths {
+            let p = p.trim_end_matches('/');
+            if !def.storage.iter().any(|v| &v.name == name) && !Path::new(p).starts_with(&svc_dir) {
+                purged.kept_folders.push(p.to_string());
+            }
+        }
+    }
+
+    // A folder it keeps is never deleted, also through a symlink or under
+    // another volume's name; nor is a folder of the user's that it mounts
+    // (extra folders, path settings such as a media folder) and that sits
+    // inside one about to go. Whatever stays for that is named.
+    let kept: Vec<std::path::PathBuf> = purged.kept_folders.iter().map(|p| norm(p)).collect();
+    let mounted: Vec<std::path::PathBuf> = st
+        .extra_folders
+        .iter()
+        .map(|f| &f.host_path)
+        .chain(
+            st.env_overrides
+                .values()
+                .filter(|v| v.starts_with('/') || v.starts_with('~')),
+        )
+        .map(|p| norm(p))
+        .filter(|p| p.components().count() > 1) // never `/` itself
+        .collect();
+    let (stay, go): (Vec<_>, Vec<_>) = doomed.into_iter().partition(|d| {
+        let d = canon(d.clone());
+        kept.iter().any(|k| k.starts_with(&d) || d.starts_with(k))
+            || mounted.iter().any(|m| m.starts_with(&d))
+    });
+    doomed = go;
+    for d in stay {
+        let d = d.to_string_lossy().into_owned();
+        if !purged.kept_folders.contains(&d) {
+            purged.kept_folders.push(d);
+        }
+    }
+
+    // Never delete a folder another app uses, or one its local backups live in.
+    doomed.push(svc_dir.clone());
+    let ours: Vec<std::path::PathBuf> = doomed.iter().cloned().map(canon).collect();
+    // A restic repository on disk (any job not on S3, also another app's) is
+    // never touched: not when it lies in a folder about to go, nor its own
+    // folders (`data` holds every snapshot) when a volume shares the name.
+    const RESTIC: [&str; 6] = ["config", "data", "index", "keys", "locks", "snapshots"];
+    let mut repos = Vec::new();
+    for (owner, owner_st) in config::list_app_states(base) {
+        for job in &owner_st.backup_jobs {
+            let dest = crate::backup::resolve_job_destination(
+                job,
+                &owner,
+                &global,
+                owner_st.backup_password.as_deref(),
+            );
+            let shown = dest.repository.unwrap_or_default();
+            let shown = shown.trim_end_matches('/').to_string();
+            if !shown.is_empty() && !shown.starts_with("s3:") {
+                repos.push((owner.clone(), norm(&shown), shown));
+            }
+        }
+    }
+    for (owner, repo, shown) in &repos {
+        let hits_repo = |d: &std::path::PathBuf| {
+            repo.starts_with(d)
+                || d.strip_prefix(repo).is_ok_and(|rest| {
+                    rest.components()
+                        .next()
+                        .is_some_and(|c| RESTIC.iter().any(|r| c.as_os_str() == *r))
+                })
+        };
+        // A file: apps such as Sonarr have a `config` volume folder.
+        if is_file_or_unknown(&repo.join("config")) && ours.iter().any(hits_repo) {
+            return Err(AppError::Invalid(format!(
+                "{owner}'s backups are stored in {shown}, and deleting {app_id}'s data \
+                 folders would delete them too, so nothing was deleted. To forget it \
+                 anyway, move that backup repository elsewhere first."
+            )));
+        }
+    }
+    // A repository no job points to any more (a forgotten app's, a deleted
+    // job's) still holds snapshots someone may have the password for.
+    let is_repo = |p: &Path| is_file_or_unknown(&p.join("config")) && p.join("keys").is_dir();
+    for d in &ours {
+        let in_repo = d.parent().is_some_and(is_repo)
+            && d.file_name()
+                .is_some_and(|n| RESTIC.iter().any(|r| n == *r));
+        if is_repo(d) || in_repo {
+            return Err(AppError::Invalid(format!(
+                "{} holds a backup repository, and deleting {app_id}'s data folders \
+                 would delete it too, so nothing was deleted. To forget it anyway, \
+                 move that backup repository elsewhere first.",
+                if in_repo { d.parent().unwrap_or(d) } else { d }.display()
+            )));
+        }
+    }
+    // An app whose settings can't be read might use one of them.
+    let apps_dir = base.join("apps");
+    for entry in std::fs::read_dir(&apps_dir).into_iter().flatten().flatten() {
+        let other_id = entry.file_name().to_string_lossy().into_owned();
+        if other_id != app_id
+            && entry.path().join("state.toml").exists()
+            && config::load_app_state(base, &other_id).is_err()
+        {
+            return Err(AppError::Invalid(format!(
+                "{other_id}'s saved settings can't be read, so it can't be told whether \
+                 it uses {app_id}'s folders. Nothing was deleted."
+            )));
+        }
+    }
+    for (other_id, other) in config::list_app_states(base) {
+        if other_id == app_id {
+            continue;
+        }
+        let used = other
+            .storage_paths
+            .values()
+            .chain(other.extra_folders.iter().map(|f| &f.host_path))
+            .chain(
+                other
+                    .env_overrides
+                    .values()
+                    .filter(|v| v.starts_with('/') || v.starts_with('~')),
+            );
+        for path in used {
+            let path = norm(path);
+            if let Some(ours) = ours.iter().find(|d| path.starts_with(d)) {
+                return Err(AppError::Invalid(format!(
+                    "{other_id} uses {}, so nothing of {app_id} was deleted",
+                    ours.display()
+                )));
+            }
+        }
+    }
+    doomed.pop();
+
+    for pw in st
+        .backup_jobs
+        .iter()
+        .filter_map(|j| j.password.as_ref())
+        .chain(st.backup_password.as_ref())
+    {
+        if !purged.backup_passwords.contains(pw) {
+            purged.backup_passwords.push(pw.clone());
+        }
+    }
+
+    purged.deleted_folders = doomed
+        .iter()
+        .filter(|d| std::fs::symlink_metadata(d).is_ok())
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect();
+
+    if st.installed {
+        remove_app(base, app_id).await?;
+    }
+    // Data first, state (the backup password) last: a failed purge keeps it.
+    for path in &doomed {
+        remove_tree(path).await?;
+        if let Some(app_folder) = path.parent() {
+            let _ = std::fs::remove_dir(app_folder); // only once empty
+        }
+    }
+    let entries = std::fs::read_dir(&svc_dir).map_err(|e| AppError::Io(e.to_string()))?;
+    for entry in entries.flatten() {
+        if entry.file_name() != "state.toml" {
+            remove_tree(&entry.path()).await?;
+        }
+    }
+    remove_tree(&svc_dir).await?;
+    Ok(purged)
+}
+
+/// A file is there, or it can't be told (so whatever it guards stays).
+fn is_file_or_unknown(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(m) => m.is_file(),
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
+/// Delete a file or folder, falling back to a throwaway container for files
+/// an app's containers wrote as root.
+async fn remove_tree(path: &Path) -> Result<(), AppError> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    // A photo library takes a while: off the async workers.
+    let owned = path.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || {
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&owned)
+        } else {
+            std::fs::remove_file(&owned)
+        }
+    })
+    .await;
+    if matches!(removed, Ok(Ok(()))) {
+        return Ok(());
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let _ = tokio::process::Command::new("docker")
+            .arg("run")
+            .arg("--rm")
+            .arg("-v")
+            .arg(format!("{}:/p", parent.display()))
+            .args(["--entrypoint", "rm", crate::backup::RESTIC_IMAGE, "-rf"])
+            .arg(Path::new("/p").join(name))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(AppError::Io(format!("Could not delete {}", path.display())));
+    }
+    Ok(())
 }
 
 /// Nuke everything: stop all apps, remove all containers, delete all data.
@@ -1721,6 +2081,537 @@ mod tests {
         .unwrap();
         let st = config::load_app_state(base, "immich").unwrap();
         assert_eq!(st.env_overrides["IMMICH_DB_PASSWORD"], "new");
+    }
+
+    #[tokio::test]
+    async fn purge_deletes_what_remove_kept_and_reinstall_starts_fresh() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let vars = |pw: &str| HashMap::from([("IMMICH_DB_PASSWORD".to_string(), pw.to_string())]);
+        install_app_setup(
+            base,
+            &registry,
+            "immich",
+            None,
+            Some(&vars("old")),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut st = config::load_app_state(base, "immich").unwrap();
+        st.backup_jobs = vec![crate::testutil::dummy_backup_job("job1")];
+        st.backup_password = Some("restic-pw".to_string());
+        let library = config::app_dir(base, "immich").join("volumes/library");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("photo.jpg"), "jpg").unwrap();
+        keep_removed_app(base, "immich", st).unwrap();
+
+        let purged = purge_app(base, &registry, "immich").await.unwrap();
+        assert_eq!(purged.backup_passwords, ["restic-pw"]);
+        assert!(purged.kept_folders.is_empty());
+        assert!(!config::app_dir(base, "immich").exists());
+        assert!(config::list_app_states(base).is_empty());
+
+        install_app_setup(
+            base,
+            &registry,
+            "immich",
+            None,
+            Some(&vars("new")),
+            None,
+            None,
+        )
+        .unwrap();
+        let st = config::load_app_state(base, "immich").unwrap();
+        assert_eq!(st.env_overrides["IMMICH_DB_PASSWORD"], "new");
+        assert!(st.backup_jobs.is_empty());
+        assert!(st.backup_password.is_none());
+        assert!(!library.join("photo.jpg").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_deletes_default_storage_folders_but_keeps_picked_ones() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let shared = base.join("disk");
+        let global = config::GlobalConfig {
+            default_storage_path: Some(shared.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        config::save_global_config(base, &global).unwrap();
+        let vars = |pw: &str| HashMap::from([("IMMICH_DB_PASSWORD".to_string(), pw.to_string())]);
+        install_app_setup(
+            base,
+            &registry,
+            "immich",
+            None,
+            Some(&vars("old")),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut st = config::load_app_state(base, "immich").unwrap();
+        let db = std::path::PathBuf::from(&st.storage_paths["postgres"]);
+        assert!(db.starts_with(shared.join("immich")), "{}", db.display());
+        std::fs::write(db.join("PG_VERSION"), "18").unwrap();
+        // The user moved the library to a disk of their own.
+        let picked = base.join("photos/library");
+        std::fs::create_dir_all(&picked).unwrap();
+        std::fs::write(picked.join("photo.jpg"), "jpg").unwrap();
+        st.storage_paths
+            .insert("library".into(), format!("{}/", picked.display()));
+        keep_removed_app(base, "immich", st).unwrap();
+        // Another app's data next to it stays.
+        std::fs::create_dir_all(shared.join("jellyfin")).unwrap();
+
+        let purged = purge_app(base, &registry, "immich").await.unwrap();
+        // The library's old default folder may hold what it had before the
+        // move, or be someone else's: it stays too, and is named.
+        let old_library = shared.join("immich/library");
+        assert_eq!(
+            purged.kept_folders,
+            [picked.to_string_lossy(), old_library.to_string_lossy()]
+        );
+        assert!(purged.backup_passwords.is_empty());
+        assert!(picked.join("photo.jpg").exists());
+        assert!(old_library.exists());
+        assert!(!shared.join("immich/postgres").exists());
+        let db_folder = db.to_string_lossy().trim_end_matches('/').to_string();
+        assert!(purged.deleted_folders.contains(&db_folder), "{purged:?}");
+        assert!(shared.join("jellyfin").exists());
+
+        // A reinstall lands in the same default folders, now empty, with the new password.
+        install_app_setup(
+            base,
+            &registry,
+            "immich",
+            None,
+            Some(&vars("new")),
+            None,
+            None,
+        )
+        .unwrap();
+        let st = config::load_app_state(base, "immich").unwrap();
+        assert_eq!(st.env_overrides["IMMICH_DB_PASSWORD"], "new");
+        assert!(!db.join("PG_VERSION").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_a_folder_another_app_uses() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let vars = HashMap::from([("IMMICH_DB_PASSWORD".to_string(), "pw".to_string())]);
+        install_app_setup(base, &registry, "immich", None, Some(&vars), None, None).unwrap();
+        let st = config::load_app_state(base, "immich").unwrap();
+        let library = st.storage_paths["library"].clone();
+        keep_removed_app(base, "immich", st).unwrap();
+        let reader = InstalledAppState {
+            installed: true,
+            extra_folders: vec![config::ExtraFolder {
+                container_path: "/photos".into(),
+                host_path: library.clone(),
+            }],
+            ..Default::default()
+        };
+        config::save_app_state(base, "photoprism", &reader).unwrap();
+
+        let err = purge_app(base, &registry, "immich").await.unwrap_err();
+        assert!(err.to_string().contains("photoprism"), "{err}");
+        assert!(Path::new(&library).exists());
+        assert!(config::app_dir(base, "immich").join("state.toml").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_an_unreadable_kept_state() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let app_dir = config::app_dir(base, "immich");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("state.toml"), "not = [valid").unwrap();
+        let err = purge_app(base, &registry, "immich").await.unwrap_err();
+        assert!(err.to_string().contains("state.toml"), "{err}");
+        let kept = std::fs::read_to_string(app_dir.join("state.toml")).unwrap();
+        assert_eq!(kept, "not = [valid");
+    }
+
+    /// Default storage and default local backups both on `<base>/hdd`.
+    fn same_disk(base: &Path) -> String {
+        let hdd = base.join("hdd").to_string_lossy().into_owned();
+        let global = config::GlobalConfig {
+            default_storage_path: Some(hdd.clone()),
+            default_local_destination: Some(config::BackupConfig {
+                repository: Some(hdd.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config::save_global_config(base, &global).unwrap();
+        hdd
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_a_repo_that_shares_its_folder() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let hdd = Path::new(&same_disk(base)).to_path_buf();
+        let vars = HashMap::from([("IMMICH_DB_PASSWORD".to_string(), "pw".to_string())]);
+        install_app_setup(base, &registry, "immich", None, Some(&vars), None, None).unwrap();
+        let mut st = config::load_app_state(base, "immich").unwrap();
+        st.backup_jobs = vec![crate::testutil::dummy_backup_job("job1")];
+        st.backup_jobs[0].repository = None;
+        keep_removed_app(base, "immich", st).unwrap();
+        // The repository is <hdd>/immich, next to the data folders.
+        std::fs::write(hdd.join("immich/config"), "restic").unwrap();
+        std::fs::create_dir_all(hdd.join("immich/data/00")).unwrap();
+
+        let purged = purge_app(base, &registry, "immich").await.unwrap();
+        assert!(!hdd.join("immich/library").exists());
+        assert!(hdd.join("immich/config").exists());
+        assert!(hdd.join("immich/data/00").exists());
+        let library = hdd.join("immich/library").to_string_lossy().into_owned();
+        assert!(purged.deleted_folders.contains(&library), "{purged:?}");
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_when_a_volume_is_a_restic_folder_of_its_repo() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let hdd = Path::new(&same_disk(base)).to_path_buf();
+        // Gitea's one volume is `data`: <hdd>/gitea/data is also the repo's pack folder.
+        let mut job = crate::testutil::dummy_backup_job("job1");
+        job.repository = None;
+        let st = InstalledAppState {
+            backup_jobs: vec![job],
+            ..Default::default()
+        };
+        config::save_app_state(base, "gitea", &st).unwrap();
+        std::fs::create_dir_all(hdd.join("gitea/data/00")).unwrap();
+        std::fs::write(hdd.join("gitea/config"), "restic").unwrap();
+
+        let err = purge_app(base, &registry, "gitea").await.unwrap_err();
+        assert!(err.to_string().contains("would delete them too"), "{err}");
+        assert!(hdd.join("gitea/data/00").exists());
+
+        // Also for a "remote" job whose repository is a plain folder.
+        let mut st = config::load_app_state(base, "gitea").unwrap();
+        st.backup_jobs[0].destination_type = "remote".into();
+        st.backup_jobs[0].repository = Some(hdd.to_string_lossy().into_owned());
+        config::save_app_state(base, "gitea", &st).unwrap();
+        assert!(purge_app(base, &registry, "gitea").await.is_err());
+        assert!(hdd.join("gitea/data/00").exists());
+
+        // Before the first backup there is no repository to lose.
+        std::fs::remove_file(hdd.join("gitea/config")).unwrap();
+        purge_app(base, &registry, "gitea").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn purge_tells_a_config_volume_from_a_repo() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let hdd = Path::new(&same_disk(base)).to_path_buf();
+        let mut job = crate::testutil::dummy_backup_job("job1");
+        job.repository = None;
+        let st = InstalledAppState {
+            backup_jobs: vec![job],
+            ..Default::default()
+        };
+        // <hdd>/sonarr/config is Sonarr's volume folder, not a repo's config file.
+        config::save_app_state(base, "sonarr", &st).unwrap();
+        std::fs::create_dir_all(hdd.join("sonarr/config")).unwrap();
+        purge_app(base, &registry, "sonarr").await.unwrap();
+        assert!(!hdd.join("sonarr/config").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_a_repo_no_job_points_to() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let hdd = Path::new(&same_disk(base)).to_path_buf();
+        // A fresh gitea, no jobs; <hdd>/gitea still holds a forgotten install's repo.
+        config::save_app_state(base, "gitea", &InstalledAppState::default()).unwrap();
+        std::fs::create_dir_all(hdd.join("gitea/data/00")).unwrap();
+        std::fs::create_dir_all(hdd.join("gitea/keys")).unwrap();
+        std::fs::write(hdd.join("gitea/config"), "restic").unwrap();
+
+        let err = purge_app(base, &registry, "gitea").await.unwrap_err();
+        assert!(
+            err.to_string().contains("holds a backup repository"),
+            "{err}"
+        );
+        assert!(hdd.join("gitea/data/00").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_when_a_repo_lies_in_its_folders() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let backups = config::app_dir(base, "jellyfin").join("volumes/backups");
+        let mut job = crate::testutil::dummy_backup_job("job1");
+        job.repository = Some(backups.to_string_lossy().into_owned());
+        // Another app's backups, kept in jellyfin's folder.
+        let other = InstalledAppState {
+            installed: true,
+            backup_jobs: vec![job],
+            ..Default::default()
+        };
+        config::save_app_state(base, "immich", &other).unwrap();
+        config::save_app_state(base, "jellyfin", &InstalledAppState::default()).unwrap();
+        std::fs::create_dir_all(backups.join("immich")).unwrap();
+        std::fs::write(backups.join("immich/config"), "restic").unwrap();
+
+        let err = purge_app(base, &registry, "jellyfin").await.unwrap_err();
+        assert!(err.to_string().contains("immich's backups"), "{err}");
+        assert!(backups.join("immich/config").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_protects_mounted_folders_inside_its_own_only() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let home = base.join("home");
+        let global = config::GlobalConfig {
+            default_storage_path: Some(home.join("me/data").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        config::save_global_config(base, &global).unwrap();
+        let library = home.join("me/data/immich/library");
+        let mounted = home.join("me/data/immich/postgres/shared");
+        for d in [&library, &mounted] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let st = InstalledAppState {
+            // A media folder above its data (e.g. `/home`) protects nothing.
+            env_overrides: HashMap::from([
+                ("MEDIA_PATH".into(), home.to_string_lossy().into_owned()),
+                ("ROOT".into(), "/".into()),
+            ]),
+            // A folder of the user's mounted from inside one is kept, and so is that one.
+            extra_folders: vec![config::ExtraFolder {
+                container_path: "/shared".into(),
+                host_path: mounted.to_string_lossy().into_owned(),
+            }],
+            ..Default::default()
+        };
+        config::save_app_state(base, "immich", &st).unwrap();
+
+        let purged = purge_app(base, &registry, "immich").await.unwrap();
+        assert!(!library.exists());
+        assert!(mounted.exists());
+        let postgres = home.join("me/data/immich/postgres");
+        assert_eq!(purged.kept_folders, [postgres.to_string_lossy()]);
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_a_picked_folder_that_is_another_default() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let shared = base.join("disk");
+        let global = config::GlobalConfig {
+            default_storage_path: Some(shared.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        config::save_global_config(base, &global).unwrap();
+        // The library was pointed at postgres's default folder, and the
+        // ml_cache inside its own default folder.
+        let postgres_default = shared.join("immich/postgres");
+        let cache = shared.join("immich/ml_cache/sub");
+        for d in [&postgres_default, &cache] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f"), "x").unwrap();
+        }
+        let st = InstalledAppState {
+            storage_paths: HashMap::from([
+                ("library".into(), format!("{}/", postgres_default.display())),
+                ("ml_cache".into(), format!("{}/", cache.display())),
+            ]),
+            ..Default::default()
+        };
+        config::save_app_state(base, "immich", &st).unwrap();
+
+        let purged = purge_app(base, &registry, "immich").await.unwrap();
+        assert!(postgres_default.join("f").exists());
+        assert!(cache.join("f").exists());
+        assert!(purged.deleted_folders.is_empty(), "{purged:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn purge_keeps_a_picked_folder_reached_through_a_symlinked_default() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("immich/library")).unwrap();
+        std::fs::write(real.join("immich/library/photo.jpg"), "jpg").unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        let global = config::GlobalConfig {
+            default_storage_path: Some(base.join("link").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        config::save_global_config(base, &global).unwrap();
+        let st = InstalledAppState {
+            storage_paths: HashMap::from([(
+                "library".into(),
+                format!("{}/", real.join("immich/library").display()),
+            )]),
+            ..Default::default()
+        };
+        config::save_app_state(base, "immich", &st).unwrap();
+
+        let purged = purge_app(base, &registry, "immich").await.unwrap();
+        assert!(real.join("immich/library/photo.jpg").exists());
+        let library = real.join("immich/library").to_string_lossy().into_owned();
+        assert!(purged.kept_folders.contains(&library), "{purged:?}");
+    }
+
+    #[tokio::test]
+    async fn purge_waits_for_a_running_backup() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut job = crate::testutil::dummy_backup_job("job1");
+        job.last_status = Some("running".into());
+        let st = InstalledAppState {
+            installed: true,
+            backup_jobs: vec![job],
+            ..Default::default()
+        };
+        config::save_app_state(base, "immich", &st).unwrap();
+        let err = purge_app(base, &registry, "immich").await.unwrap_err();
+        assert!(err.to_string().contains("running"), "{err}");
+        assert!(config::app_dir(base, "immich").join("state.toml").exists());
+
+        // Remove clears a backup it cut short, so Forget isn't blocked for good.
+        let st = config::load_app_state(base, "immich").unwrap();
+        keep_removed_app(base, "immich", st).unwrap();
+        let st = config::load_app_state(base, "immich").unwrap();
+        assert_eq!(st.backup_jobs[0].last_status.as_deref(), Some("failed"));
+        purge_app(base, &registry, "immich").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_while_another_apps_settings_are_unreadable() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        config::save_app_state(base, "immich", &InstalledAppState::default()).unwrap();
+        let broken = config::app_dir(base, "jellyfin");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("state.toml"), "not = [valid").unwrap();
+        let err = purge_app(base, &registry, "immich").await.unwrap_err();
+        assert!(err.to_string().contains("jellyfin"), "{err}");
+        assert!(config::app_dir(base, "immich").join("state.toml").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn purge_deletes_a_symlink_not_its_target() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keep.txt"), "x").unwrap();
+        config::save_app_state(base, "immich", &InstalledAppState::default()).unwrap();
+        let volumes = config::app_dir(base, "immich").join("volumes");
+        std::fs::create_dir_all(&volumes).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, volumes.join("library")).unwrap();
+
+        purge_app(base, &registry, "immich").await.unwrap();
+        assert!(!config::app_dir(base, "immich").exists());
+        assert!(elsewhere.join("keep.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_of_an_app_no_longer_in_the_catalogue_keeps_its_folders() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let data = base.join("data/old");
+        std::fs::create_dir_all(&data).unwrap();
+        // (Also: a volume a catalogue app no longer has stays and is named.)
+        let st = InstalledAppState {
+            storage_paths: HashMap::from([("data".into(), format!("{}/", data.display()))]),
+            ..Default::default()
+        };
+        config::save_app_state(base, "retired", &st).unwrap();
+        let purged = purge_app(base, &registry, "retired").await.unwrap();
+        assert_eq!(purged.kept_folders, [data.to_string_lossy()]);
+        assert!(data.exists());
+        assert!(!config::app_dir(base, "retired").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_names_the_folder_of_a_volume_the_catalogue_dropped() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let old = base.join("disk/immich/thumbs");
+        std::fs::create_dir_all(&old).unwrap();
+        let st = InstalledAppState {
+            storage_paths: HashMap::from([("thumbs".into(), format!("{}/", old.display()))]),
+            ..Default::default()
+        };
+        config::save_app_state(base, "immich", &st).unwrap();
+        let purged = purge_app(base, &registry, "immich").await.unwrap();
+        assert_eq!(purged.kept_folders, [old.to_string_lossy()]);
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn a_removed_instance_installs_again_under_its_own_id() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let kept = InstalledAppState {
+            definition_id: Some("filebrowser".into()),
+            ..Default::default()
+        };
+        config::save_app_state(base, "filebrowser-2", &kept).unwrap();
+        let vars = HashMap::from([
+            ("FB_USERNAME".to_string(), "admin".to_string()),
+            ("FB_PASSWORD".to_string(), "secret-password".to_string()),
+        ]);
+        let res = install_app_setup(
+            base,
+            &registry,
+            "filebrowser-2",
+            None,
+            Some(&vars),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.instance_id, "filebrowser-2");
+        let st = config::load_app_state(base, "filebrowser-2").unwrap();
+        assert!(st.installed);
+        assert_eq!(st.definition_id.as_deref(), Some("filebrowser"));
+        assert!(!config::app_dir(base, "filebrowser").exists());
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_unknown_and_bad_ids() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join("apps")).unwrap();
+        std::fs::write(base.join("keep.txt"), "x").unwrap();
+        assert!(purge_app(base, &registry, "immich").await.is_err());
+        assert!(purge_app(base, &registry, "..").await.is_err());
+        assert!(purge_app(base, &registry, "").await.is_err());
+        assert!(base.join("keep.txt").exists());
     }
 
     #[test]

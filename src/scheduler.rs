@@ -41,11 +41,11 @@ fn recover_interrupted(state: &AppState) {
             // Mark the crashed run as failed so the UI doesn't show "Unknown"
             {
                 let _lock = STATE_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(mut st) = config::load_app_state(&state.data_dir, id) {
-                    if let Some(j) = st.backup_jobs.iter_mut().find(|j2| j2.id == job.id) {
-                        j.last_status = Some("failed".to_string());
-                        j.last_error = Some("Interrupted (server restarted)".to_string());
-                    }
+                if let Ok(mut st) = config::load_app_state(&state.data_dir, id)
+                    && let Some(j) = st.backup_jobs.iter_mut().find(|j2| j2.id == job.id)
+                {
+                    j.last_status = Some("failed".to_string());
+                    j.last_error = Some("Interrupted (server restarted)".to_string());
                     let _ = config::save_app_state(&state.data_dir, id, &st);
                 }
             }
@@ -90,6 +90,15 @@ async fn check_and_run(state: &AppState) {
     let global_config = config::load_global_config(&state.data_dir).unwrap_or_default();
 
     for id in &installed {
+        // Being deleted.
+        if state
+            .purging
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+        {
+            continue;
+        }
         let svc_state = match config::load_app_state(&state.data_dir, id) {
             Ok(s) if s.installed => s,
             _ => continue,
@@ -121,12 +130,11 @@ async fn check_and_run(state: &AppState) {
                         {
                             let _lock =
                                 STATE_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Ok(mut st) = config::load_app_state(&state.data_dir, id) {
-                                if let Some(j) =
+                            if let Ok(mut st) = config::load_app_state(&state.data_dir, id)
+                                && let Some(j) =
                                     st.backup_jobs.iter_mut().find(|j2| j2.id == job.id)
-                                {
-                                    j.last_skipped_at = Some(chrono::Utc::now().to_rfc3339());
-                                }
+                            {
+                                j.last_skipped_at = Some(chrono::Utc::now().to_rfc3339());
                                 let _ = config::save_app_state(&state.data_dir, id, &st);
                             }
                         }

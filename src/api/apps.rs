@@ -366,6 +366,7 @@ fn build_app_info(
         category: def.metadata.category.clone(),
         installed: svc_state.installed,
         kept_backups,
+        kept_data: false,
         has_storage: !def.storage.is_empty(),
         backup_supported: def.metadata.backup_supported,
         containers: app_containers,
@@ -468,6 +469,9 @@ pub struct AppInfo {
     /// Removed, but its backups (jobs and restic password) are kept, so its
     /// snapshots can still be listed and restored.
     pub kept_backups: bool,
+    /// Removed, but its state is kept (data, passwords, backup jobs): installing
+    /// it again picks them back up, and a purge deletes them.
+    pub kept_data: bool,
     pub has_storage: bool,
     pub backup_supported: bool,
     pub containers: Vec<ContainerStatus>,
@@ -604,22 +608,24 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
     let mut entries: Vec<AppEntry> = Vec::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // Removed apps that kept their backups: only what the Backups page needs.
-    let mut kept: HashMap<String, InstalledAppState> =
-        config::list_apps_with_backups(&state.data_dir)
-            .into_iter()
-            .filter(|(_, st)| !st.installed)
-            .map(|(id, st)| {
-                let view = InstalledAppState {
-                    backup_jobs: st.backup_jobs,
-                    storage_paths: st.storage_paths,
-                    display_name: st.display_name,
-                    definition_id: st.definition_id,
-                    ..Default::default()
-                };
-                (id, view)
-            })
-            .collect();
+    // Removed apps (Remove keeps their state): only what the Backups page and
+    // the app's Forget action need.
+    let mut kept: HashMap<String, InstalledAppState> = config::list_app_states(&state.data_dir)
+        .into_iter()
+        .filter(|(_, st)| !st.installed)
+        .map(|(id, st)| {
+            let view = InstalledAppState {
+                backup_jobs: st.backup_jobs,
+                backup_password: st.backup_password,
+                storage_paths: st.storage_paths,
+                display_name: st.display_name,
+                definition_id: st.definition_id,
+                ..Default::default()
+            };
+            (id, view)
+        })
+        .collect();
+    let kept_ids: std::collections::HashSet<String> = kept.keys().cloned().collect();
 
     // Registry apps
     for (id, def) in state.registry.iter() {
@@ -638,7 +644,7 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
         seen_ids.insert(id.clone());
     }
 
-    // Installed instances not in registry (e.g. filebrowser-2), and removed ones with backups
+    // Installed instances not in registry (e.g. filebrowser-2), and removed ones
     let mut others: Vec<(String, InstalledAppState)> = installed
         .iter()
         .filter(|id| !seen_ids.contains(*id))
@@ -729,6 +735,7 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
             sidecar_results[i],
             &state.data_dir,
         ));
+        apps[i].kept_data = !entry.svc_state.installed && kept_ids.contains(&entry.id);
     }
 
     // A sidecar whose auth key was refused restart-loops forever, so say so
@@ -895,21 +902,114 @@ pub async fn app_stop(State(state): State<AppState>, Path(id): Path<String>) -> 
     }
 }
 
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct RemoveQuery {
+    /// Also delete what Remove keeps (data, passwords, backup jobs). Works on
+    /// an app that was already removed.
+    #[serde(default)]
+    purge: bool,
+}
+
 #[utoipa::path(
     delete,
     path = "/apps/{id}",
-    params(("id" = String, Path, description = "App ID")),
+    params(("id" = String, Path, description = "App ID"), RemoveQuery),
     responses(
         (status = 200, description = "App removed", body = ActionResponse),
-        (status = 400, description = "Remove error", body = ActionResponse)
+        (status = 400, description = "Remove error", body = ActionResponse),
+        (status = 409, description = "A backup or restore of the app is running", body = ActionResponse)
     )
 )]
 pub async fn app_remove(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<RemoveQuery>,
 ) -> impl IntoResponse {
     if let Err(e) = config::validate_app_id(&id) {
         return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    if query.purge {
+        /// Takes the mark off when the purge ends, however it ends.
+        struct Unmark(
+            std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+            String,
+        );
+        impl Drop for Unmark {
+            fn drop(&mut self) {
+                self.0
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.1);
+            }
+        }
+        // Not while an install holds the lock. The lock and the mark go with
+        // the purge task below, so a dropped connection releases neither early.
+        let lock = state.install_lock.clone().lock_owned().await;
+        // Marked first, then checked: a deploy starting now sees the mark
+        // (deploys mark, then check, too); backups and restores check it.
+        state
+            .purging
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone());
+        let unmark = Unmark(state.purging.clone(), id.clone());
+        let busy = state
+            .deploying
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+            || state
+                .backup_progress
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|p| p.app_id == id && p.status == "running")
+            || state
+                .restore_progress
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|p| p.app_id == id && p.status == "running");
+        if busy {
+            return action_err(
+                StatusCode::CONFLICT,
+                format!(
+                    "{id} is busy (deploying, backing up or restoring). Try again once it's done."
+                ),
+            )
+            .into_response();
+        }
+        let (base, registry, app) = (state.data_dir.clone(), state.registry.clone(), id.clone());
+        let task = tokio::spawn(async move {
+            let (_lock, _unmark) = (lock, unmark);
+            crate::apps::purge_app(&base, &registry, &app).await
+        });
+        let result = task
+            .await
+            .unwrap_or_else(|e| Err(crate::error::AppError::Io(format!("Delete failed: {e}"))));
+        // The password isn't sent: the dialog offers to copy it beforehand.
+        return match result {
+            Ok(p) => {
+                let mut msg = format!("App {id} and its data deleted.");
+                if !p.deleted_folders.is_empty() {
+                    msg += &format!(" Deleted: {}.", p.deleted_folders.join(", "));
+                }
+                if !p.kept_folders.is_empty() {
+                    msg += &format!(" Left in place: {}.", p.kept_folders.join(", "));
+                }
+                action_ok(msg).into_response()
+            }
+            Err(e) => action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        };
+    }
+    // Remove would save the state a purge running now is deleting.
+    if state
+        .purging
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&id)
+    {
+        return action_err(StatusCode::CONFLICT, format!("{id} is being deleted")).into_response();
     }
     match crate::apps::remove_app(&state.data_dir, &id).await {
         Ok(()) => action_ok(format!("App {id} removed")).into_response(),
@@ -1173,7 +1273,17 @@ pub async fn app_backup_password(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_id(&id)?;
-    let svc_state = require_installed_state(&state.data_dir, &id)?;
+    // A removed app keeps its password, so it can be copied before a purge.
+    if !config::app_dir(&state.data_dir, &id)
+        .join("state.toml")
+        .exists()
+    {
+        return Err(
+            action_err(StatusCode::BAD_REQUEST, format!("App {id} not installed")).into_response(),
+        );
+    }
+    let svc_state = config::load_app_state(&state.data_dir, &id)
+        .map_err(|e| action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
     Ok(Json(BackupPasswordResponse {
         password: svc_state.backup_password,
     }))
@@ -1282,13 +1392,20 @@ pub async fn app_backup_run(
     validate_id(&id)?;
     require_installed_state(&state.data_dir, &id)?;
     require_definition(&id, &state.registry, &state.data_dir)?;
+    if super::backup::is_busy(&state, &id) {
+        return Err(action_err(
+            StatusCode::CONFLICT,
+            format!("{id} is busy, try again soon"),
+        )
+        .into_response());
+    }
 
     let global_config = config::load_global_config(&state.data_dir).unwrap_or_default();
 
     match backup::backup_app(&state.data_dir, &id, &state.registry, &global_config).await {
         Ok(results) => {
             // Update last_backup_at
-            if let Ok(mut st) = config::load_app_state(&state.data_dir, &id) {
+            if let Ok(mut st) = config::load_existing_app_state(&state.data_dir, &id) {
                 st.last_backup_at = Some(chrono::Utc::now().to_rfc3339());
                 let _ = config::save_app_state(&state.data_dir, &id, &st);
             }

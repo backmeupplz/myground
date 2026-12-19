@@ -78,6 +78,8 @@ export interface AppInfo {
   installed: boolean;
   /** Removed, but its backups are kept and can still be restored. */
   kept_backups: boolean;
+  /** Removed, but its data, passwords and backup jobs are kept for a reinstall. */
+  kept_data: boolean;
   has_storage: boolean;
   backup_supported: boolean;
   containers: ContainerStatus[];
@@ -582,8 +584,11 @@ export const api = {
   stopApp: (id: string) =>
     request<ActionResponse>(`/api/apps/${id}/stop`, { method: "POST" }),
 
-  removeApp: (id: string) =>
-    request<ActionResponse>(`/api/apps/${id}`, { method: "DELETE" }),
+  /** `purge` also deletes what Remove keeps; it works on a removed app too. */
+  removeApp: (id: string, purge = false) =>
+    request<ActionResponse>(`/api/apps/${id}${purge ? "?purge=true" : ""}`, {
+      method: "DELETE",
+    }),
 
   disks: () => request<DiskInfo[]>("/api/disks"),
 
