@@ -118,7 +118,7 @@ enum AppAction {
         /// App ID
         id: String,
     },
-    /// Remove an app and its data
+    /// Remove an app (keeps its data, passwords and backups)
     Remove {
         /// App ID
         id: String,

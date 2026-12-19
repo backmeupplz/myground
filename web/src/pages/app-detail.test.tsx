@@ -10,6 +10,7 @@ const mockApp: AppInfo = {
   icon: "folder",
   category: "files",
   installed: true,
+  kept_backups: false,
   has_storage: true,
   backup_supported: true,
   containers: [

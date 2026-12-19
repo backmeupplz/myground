@@ -70,7 +70,7 @@ export function Backups({}: Props) {
         api.apps(),
       ]);
       setJobs(jobList);
-      const backupApps = appList.filter((a) => a.installed && a.backup_supported);
+      const backupApps = appList.filter((a) => (a.installed || a.kept_backups) && a.backup_supported);
       setApps(backupApps);
       setLoading(false);
 
@@ -213,6 +213,24 @@ export function Backups({}: Props) {
     }
   };
 
+  // A refused restore (e.g. the database of a removed app) shows on its row.
+  const showRestoreRefusal = (snapshotId: string, e: unknown) => {
+    setRestoring(null);
+    setRestoreProgressMap((prev) => ({
+      ...prev,
+      [snapshotId]: {
+        restore_id: "",
+        snapshot_id: snapshotId,
+        app_id: "",
+        status: "failed",
+        phase: "done",
+        started_at: new Date().toISOString(),
+        error: e instanceof Error ? e.message : "Restore failed",
+        log_lines: [],
+      },
+    }));
+  };
+
   const handleRestore = async (snapshotId: string, targetPath: string) => {
     setRestoring(snapshotId);
     try {
@@ -231,8 +249,8 @@ export function Backups({}: Props) {
           },
         }));
       }
-    } catch {
-      setRestoring(null);
+    } catch (e) {
+      showRestoreRefusal(snapshotId, e);
     }
   };
 
@@ -276,8 +294,8 @@ export function Backups({}: Props) {
           },
         }));
       }
-    } catch {
-      setRestoring(null);
+    } catch (e) {
+      showRestoreRefusal(snapshotId, e);
     }
   };
 
@@ -597,7 +615,7 @@ export function Backups({}: Props) {
       {/* Add/Edit Job Dialog */}
       {showAddDialog && (
         <JobDialog
-          apps={apps}
+          apps={apps.filter((a) => a.installed)}
           editJob={editingJob}
           onClose={() => { setShowAddDialog(false); setEditingJob(null); }}
           onSaved={() => { setShowAddDialog(false); setEditingJob(null); fetchData(); }}

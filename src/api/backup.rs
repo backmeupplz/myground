@@ -230,12 +230,28 @@ pub async fn backup_restore(
                     if let Some(vol) = def.storage.iter().find(|v| v.name == vol_name) {
                         if let Some(ref db_dump) = vol.db_dump {
                             if let Some(ref restore_cmd) = db_dump.restore_command {
-                                break 'db Some((
-                                    db_dump.container.clone(),
-                                    restore_cmd.clone(),
-                                    db_dump.dump_file.clone(),
-                                    db_dump.wipe_command.clone(),
-                                ));
+                                let st = config::load_app_state(&state.data_dir, app_id)
+                                    .unwrap_or_default();
+                                // Refuse before extracting: a Deep Archive thaw takes hours.
+                                if !st.installed {
+                                    return action_err(
+                                        StatusCode::BAD_REQUEST,
+                                        backup::not_installed_for_db_restore(app_id),
+                                    )
+                                    .into_response();
+                                }
+                                break 'db Some(backup::DbRestore {
+                                    base: state.data_dir.clone(),
+                                    app_id: app_id.to_string(),
+                                    container: backup::instance_container(
+                                        &db_dump.container,
+                                        st.definition_id.as_deref(),
+                                        app_id,
+                                    ),
+                                    restore_command: restore_cmd.clone(),
+                                    dump_file: db_dump.dump_file.clone(),
+                                    wipe_command: db_dump.wipe_command.clone(),
+                                });
                             }
                         }
                     }
@@ -302,7 +318,7 @@ async fn find_config_for_snapshot(
     let global_config = config::load_global_config(&state.data_dir).unwrap_or_default();
     let mut seen_repos = std::collections::HashSet::new();
 
-    for (app_id, st) in config::list_installed_apps_with_state(&state.data_dir) {
+    for (app_id, st) in config::list_apps_with_backups(&state.data_dir) {
         for job in &st.backup_jobs {
             let cfg = backup::resolve_job_destination(
                 job,

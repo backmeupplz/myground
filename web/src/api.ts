@@ -76,6 +76,8 @@ export interface AppInfo {
   icon: string;
   category: string;
   installed: boolean;
+  /** Removed, but its backups are kept and can still be restored. */
+  kept_backups: boolean;
   has_storage: boolean;
   backup_supported: boolean;
   containers: ContainerStatus[];

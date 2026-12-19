@@ -1,6 +1,6 @@
 [package]
 name = "myground"
-version = "0.1.116"
+version = "0.1.117"
 edition = "2024"
 license = "MIT"
 description = "Self-hosting platform — hold your ground"

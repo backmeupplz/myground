@@ -12,6 +12,7 @@ const mockApps: AppInfo[] = [
     icon: "globe",
     category: "utilities",
     installed: false,
+    kept_backups: false,
     has_storage: false,
     backup_supported: true,
     containers: [],
@@ -42,6 +43,7 @@ const mockApps: AppInfo[] = [
     icon: "folder",
     category: "files",
     installed: true,
+    kept_backups: false,
     has_storage: false,
     backup_supported: false,
     containers: [

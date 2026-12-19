@@ -308,7 +308,8 @@ fn build_app_info(
     sidecar_serving: Option<bool>,
     data_dir: &std::path::Path,
 ) -> AppInfo {
-    let storage = if svc_state.installed {
+    let kept_backups = !svc_state.installed && !svc_state.backup_jobs.is_empty();
+    let storage = if svc_state.installed || kept_backups {
         build_storage_status(def, svc_state)
     } else {
         Vec::new()
@@ -364,6 +365,7 @@ fn build_app_info(
         icon: def.metadata.icon.clone(),
         category: def.metadata.category.clone(),
         installed: svc_state.installed,
+        kept_backups,
         has_storage: !def.storage.is_empty(),
         backup_supported: def.metadata.backup_supported,
         containers: app_containers,
@@ -463,6 +465,9 @@ pub struct AppInfo {
     pub icon: String,
     pub category: String,
     pub installed: bool,
+    /// Removed, but its backups (jobs and restic password) are kept, so its
+    /// snapshots can still be listed and restored.
+    pub kept_backups: bool,
     pub has_storage: bool,
     pub backup_supported: bool,
     pub containers: Vec<ContainerStatus>,
@@ -599,12 +604,29 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
     let mut entries: Vec<AppEntry> = Vec::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    // Removed apps that kept their backups: only what the Backups page needs.
+    let mut kept: HashMap<String, InstalledAppState> =
+        config::list_apps_with_backups(&state.data_dir)
+            .into_iter()
+            .filter(|(_, st)| !st.installed)
+            .map(|(id, st)| {
+                let view = InstalledAppState {
+                    backup_jobs: st.backup_jobs,
+                    storage_paths: st.storage_paths,
+                    display_name: st.display_name,
+                    definition_id: st.definition_id,
+                    ..Default::default()
+                };
+                (id, view)
+            })
+            .collect();
+
     // Registry apps
     for (id, def) in state.registry.iter() {
         let svc_state = if installed.contains(id) {
             config::load_app_state(&state.data_dir, id).unwrap_or_default()
         } else {
-            InstalledAppState::default()
+            kept.remove(id).unwrap_or_default()
         };
         let idx = defs.len();
         defs.push(def);
@@ -616,12 +638,18 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
         seen_ids.insert(id.clone());
     }
 
-    // Installed instances not in registry (e.g. filebrowser-2)
-    for id in &installed {
-        if seen_ids.contains(id) {
-            continue;
-        }
-        let svc_state = config::load_app_state(&state.data_dir, id).unwrap_or_default();
+    // Installed instances not in registry (e.g. filebrowser-2), and removed ones with backups
+    let mut others: Vec<(String, InstalledAppState)> = installed
+        .iter()
+        .filter(|id| !seen_ids.contains(*id))
+        .map(|id| {
+            let st = config::load_app_state(&state.data_dir, id).unwrap_or_default();
+            (id.clone(), st)
+        })
+        .collect();
+    others.extend(kept);
+    for (id, svc_state) in others {
+        let id = &id;
         let parent_id = svc_state.definition_id.as_deref().unwrap_or(id);
         if let Some(def) = state.registry.get(parent_id) {
             let idx = defs.len();
@@ -1167,7 +1195,11 @@ pub async fn app_backup_snapshots(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_id(&id)?;
-    let svc_state = require_installed_state(&state.data_dir, &id)?;
+    // A removed app keeps its jobs, so its snapshots stay listable.
+    let svc_state = match config::load_app_state(&state.data_dir, &id) {
+        Ok(s) if s.installed || !s.backup_jobs.is_empty() => s,
+        _ => require_installed_state(&state.data_dir, &id)?,
+    };
     let global_config = config::load_global_config(&state.data_dir).unwrap_or_default();
 
     // Build configs from backup_jobs, tracking destination type for source badge

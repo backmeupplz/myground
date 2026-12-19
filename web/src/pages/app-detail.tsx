@@ -1024,8 +1024,9 @@ export function AppDetail({ id }: Props) {
                 <div>
                   <h3 class="text-gray-200 font-medium">Remove App</h3>
                   <p class="text-sm text-gray-400 mt-1">
-                    Stops containers and removes configuration. Your data files
-                    are kept.
+                    Stops the app and removes its containers. Its data files,
+                    passwords and backups are kept, so you can install it again
+                    or restore it from the Backups page.
                   </p>
                 </div>
                 {!confirmRemove ? (

@@ -17,7 +17,7 @@ use utoipa::ToSchema;
 
 use crate::config::{self, BackupConfig, BackupJob, GlobalConfig};
 use crate::error::AppError;
-use crate::registry::AppDefinition;
+use crate::registry::{AppDefinition, StorageVolume};
 use crate::state::{BackupJobProgress, RestoreProgress};
 
 pub const RESTIC_IMAGE: &str = "restic/restic:latest";
@@ -552,7 +552,7 @@ pub async fn backup_job_run(
     let mut results = Vec::new();
     let mut error_msg: Option<String> = None;
 
-    for vol in &def.storage {
+    for vol in backup_order(&def.storage) {
         let Some(host_path) = storage_paths.get(&format!("STORAGE_{}", vol.name)) else {
             continue;
         };
@@ -561,8 +561,13 @@ pub async fn backup_job_run(
 
         let res = if let Some(ref db_dump) = vol.db_dump {
             let _dump_guard = DUMP_LOCK.lock().await;
-            match dump_database(
+            let container = instance_container(
                 &db_dump.container,
+                svc_state.definition_id.as_deref(),
+                app_id,
+            );
+            match dump_database(
+                &container,
                 &db_dump.command,
                 &db_dump.dump_file,
                 &dump_dir_str,
@@ -582,7 +587,12 @@ pub async fn backup_job_run(
                     let _ = std::fs::remove_file(dump_dir.join(&db_dump.dump_file));
                     r
                 }
-                Err(e) => Err(e),
+                // A stopped app has no database container to dump: report the
+                // failure, but still save its files.
+                Err(e) => {
+                    error_msg = Some(e.to_string());
+                    continue;
+                }
             }
         } else {
             backup_path_streaming(host_path, &tag, &cfg, job_id, progress_map, cancel_set).await
@@ -628,6 +638,27 @@ pub async fn backup_job_run(
     }
 
     Ok(results)
+}
+
+/// Database dumps first: a file saved after the dump is at worst an orphan no
+/// row points at, while a dump taken last can point at a photo that was
+/// uploaded after the library was saved, and that photo is then missing.
+fn backup_order(storage: &[StorageVolume]) -> Vec<&StorageVolume> {
+    let mut vols: Vec<_> = storage.iter().collect();
+    vols.sort_by_key(|v| v.db_dump.is_none());
+    vols
+}
+
+/// A second instance's containers are renamed (`myground-immich-db` becomes
+/// `myground-immich-2-db`), the same way install renames them in its compose file.
+pub fn instance_container(container: &str, definition_id: Option<&str>, app_id: &str) -> String {
+    let prefix = crate::docker::CONTAINER_PREFIX;
+    match definition_id {
+        Some(def_id) if def_id != app_id => {
+            container.replace(&format!("{prefix}{def_id}"), &format!("{prefix}{app_id}"))
+        }
+        _ => container.to_string(),
+    }
 }
 
 /// Backup a path with streaming progress updates.
@@ -885,13 +916,22 @@ pub async fn restore_database(
     dump_path: &str,
     wipe_command: Option<&str>,
 ) -> Result<(), AppError> {
-    // 1. Wipe existing database if a wipe command is configured
+    // 1. Wipe existing database if a wipe command is configured. A database
+    // that was just started refuses connections for a few seconds, so retry.
     if let Some(wipe_cmd) = wipe_command {
-        run_docker(
+        let mut tries = 0;
+        while let Err(e) = run_docker(
             &["exec", container, "sh", "-c", wipe_cmd],
             "Database wipe failed",
         )
-        .await?;
+        .await
+        {
+            tries += 1;
+            if tries >= 30 {
+                return Err(e);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
     }
 
     // 2. Copy dump into container
@@ -1018,57 +1058,6 @@ pub async fn forget_snapshot(snapshot_id: &str, config: &BackupConfig) -> Result
     run_restic(&["forget", snapshot_id], config, &[]).await
 }
 
-/// Restore a database snapshot: extract dump from restic, then import into container.
-pub async fn restore_db_snapshot(
-    snapshot_id: &str,
-    config: &BackupConfig,
-    container: &str,
-    restore_command: &str,
-    dump_file: &str,
-) -> Result<(), AppError> {
-    require_config(config)?;
-
-    // Create a temp dir for the restore
-    let tmp_dir = std::env::temp_dir().join(format!("myground-db-restore-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| backup_err(format!("Failed to create temp dir: {e}")))?;
-
-    // Restore snapshot into the temp dir
-    let tmp_str = tmp_dir.to_string_lossy().to_string();
-    let restore_result = restore_snapshot(&tmp_str, snapshot_id, config).await;
-    if let Err(e) = restore_result {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(e);
-    }
-
-    // Find the dump file — restic restores under /data/* so check common paths
-    let candidates = [
-        tmp_dir.join("data").join(dump_file),
-        tmp_dir.join(dump_file),
-    ];
-    let dump_path = candidates.iter().find(|p| p.exists());
-
-    let dump_path = match dump_path {
-        Some(p) => p.to_string_lossy().to_string(),
-        None => {
-            // Try to find it recursively
-            match find_file_recursive(&tmp_dir, dump_file) {
-                Some(p) => p.to_string_lossy().to_string(),
-                None => {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return Err(backup_err(format!(
-                        "Dump file '{dump_file}' not found in restored snapshot"
-                    )));
-                }
-            }
-        }
-    };
-
-    let result = restore_database(container, restore_command, dump_file, &dump_path, None).await;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    result
-}
-
 /// Recursively find a file by name in a directory.
 fn find_file_recursive(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -1100,11 +1089,95 @@ pub async fn restore_snapshot(
 
     let mounts = vec![(target_path.to_string(), "/restore".to_string())];
     run_restic(
-        &["restore", snapshot_id, "--target", "/restore"],
+        &[
+            "restore",
+            &restore_source(snapshot_id),
+            "--target",
+            "/restore",
+        ],
         config,
         &mounts,
     )
     .await
+}
+
+/// Backups save the app's folder mounted at `/data`, so restore that folder's
+/// contents: the files land in the target itself, not in `<target>/data`.
+fn restore_source(snapshot_id: &str) -> String {
+    format!("{snapshot_id}:/data")
+}
+
+/// What a database restore needs: the app it belongs to and how its dump goes back in.
+pub struct DbRestore {
+    pub base: std::path::PathBuf,
+    pub app_id: String,
+    pub container: String,
+    pub restore_command: String,
+    pub dump_file: String,
+    pub wipe_command: Option<String>,
+}
+
+/// The compose service that runs `container`.
+fn compose_service_for_container(compose: &str, container: &str) -> Option<String> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(compose).ok()?;
+    doc.get("services")?
+        .as_mapping()?
+        .iter()
+        .find(|(_, svc)| svc.get("container_name").and_then(|c| c.as_str()) == Some(container))
+        .and_then(|(name, _)| name.as_str().map(str::to_string))
+}
+
+pub fn not_installed_for_db_restore(app_id: &str) -> String {
+    format!(
+        "{app_id} is not installed. Install it again (it reuses its passwords, storage folders and backup jobs), then restore its database."
+    )
+}
+
+/// Import a dump with only the app's database service up, so nothing holds
+/// the database open, then put the app back as it was (running or stopped).
+async fn restore_app_database(db: &DbRestore, dump_path: &str) -> Result<(), AppError> {
+    // No scheduled dump may save the database while it is dropped or half imported.
+    let _dump_guard = DUMP_LOCK.lock().await;
+    let st = config::load_app_state(&db.base, &db.app_id)?;
+    let svc_dir = config::app_dir(&db.base, &db.app_id);
+    let compose = std::fs::read_to_string(svc_dir.join("docker-compose.yml"))
+        .ok()
+        .filter(|_| st.installed)
+        .ok_or_else(|| backup_err(not_installed_for_db_restore(&db.app_id)))?;
+    let service = compose_service_for_container(&compose, &db.container).ok_or_else(|| {
+        backup_err(format!(
+            "No service in {}'s compose file runs {}",
+            db.app_id, db.container
+        ))
+    })?;
+    let cmd = crate::compose::detect_command().await?;
+    let running = ["ps", "--services", "--filter", "status=running"];
+    let was_running = crate::compose::run(&cmd, &svc_dir, &running)
+        .await
+        .is_ok_and(|out| !out.trim().is_empty());
+
+    let result = async {
+        crate::compose::run(&cmd, &svc_dir, &["stop"]).await?;
+        crate::compose::run(&cmd, &svc_dir, &["up", "-d", &service]).await?;
+        restore_database(
+            &db.container,
+            &db.restore_command,
+            &db.dump_file,
+            dump_path,
+            db.wipe_command.as_deref(),
+        )
+        .await
+    }
+    .await;
+
+    let back: &[&str] = if was_running {
+        &["up", "-d"]
+    } else {
+        &["down"]
+    };
+    let back = crate::compose::run(&cmd, &svc_dir, back).await;
+    result?;
+    back.map(|_| ())
 }
 
 /// Async restore with progress tracking.
@@ -1116,7 +1189,7 @@ pub async fn restore_with_progress(
     snapshot_id: &str,
     config: &BackupConfig,
     progress_map: &Arc<RwLock<HashMap<String, RestoreProgress>>>,
-    db_info: Option<(String, String, String, Option<String>)>, // (container, restore_command, dump_file, wipe_command)
+    db_info: Option<DbRestore>,
     target_path: Option<String>,
 ) {
     // Init progress entry
@@ -1139,7 +1212,7 @@ pub async fn restore_with_progress(
     }
 
     let result: Result<(), AppError> = async {
-        if let Some((container, restore_command, dump_file, wipe_command)) = db_info {
+        if let Some(db) = db_info {
             // DB restore: extract → import
             update_restore_phase(progress_map, restore_id, "extracting");
             add_restore_log(
@@ -1170,54 +1243,25 @@ pub async fn restore_with_progress(
                 "Snapshot extracted, locating dump file...",
             );
 
-            // Find the dump file
-            let candidates = [
-                tmp_dir.join("data").join(&dump_file),
-                tmp_dir.join(&dump_file),
-            ];
-            let dump_path = candidates
-                .iter()
-                .find(|p| p.exists())
-                .map(|p| p.to_string_lossy().to_string())
-                .or_else(|| {
-                    find_file_recursive(&tmp_dir, &dump_file)
-                        .map(|p| p.to_string_lossy().to_string())
-                });
-
-            let dump_path = match dump_path {
-                Some(p) => p,
-                None => {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return Err(backup_err(format!(
-                        "Dump file '{dump_file}' not found in restored snapshot"
-                    )));
-                }
+            let Some(dump_path) = find_file_recursive(&tmp_dir, &db.dump_file) else {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(backup_err(format!(
+                    "Dump file '{}' not found in restored snapshot",
+                    db.dump_file
+                )));
             };
-
-            if wipe_command.is_some() {
-                update_restore_phase(progress_map, restore_id, "wiping");
-                add_restore_log(
-                    progress_map,
-                    restore_id,
-                    &format!("Wiping existing database in {container}..."),
-                );
-            }
 
             update_restore_phase(progress_map, restore_id, "importing");
             add_restore_log(
                 progress_map,
                 restore_id,
-                &format!("Importing dump into {container}..."),
+                &format!(
+                    "Stopping {}, then replacing its database in {}...",
+                    db.app_id, db.container
+                ),
             );
 
-            let result = restore_database(
-                &container,
-                &restore_command,
-                &dump_file,
-                &dump_path,
-                wipe_command.as_deref(),
-            )
-            .await;
+            let result = restore_app_database(&db, &dump_path.to_string_lossy()).await;
             let _ = std::fs::remove_dir_all(&tmp_dir);
             result
         } else if let Some(target) = target_path {
@@ -1296,6 +1340,42 @@ fn add_restore_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_saves_database_dumps_first() {
+        let vols = crate::testutil::dummy_storage_volumes_with_db();
+        assert!(vols[0].db_dump.is_none(), "fixture lists the dump last");
+        let order: Vec<_> = backup_order(&vols).iter().map(|v| v.name.clone()).collect();
+        assert!(vols[1].db_dump.is_some());
+        assert_eq!(order, vec![vols[1].name.clone(), vols[0].name.clone()]);
+    }
+
+    #[test]
+    fn restore_strips_the_backup_mount_folder() {
+        assert_eq!(restore_source("abc123"), "abc123:/data");
+    }
+
+    #[test]
+    fn second_instance_dumps_its_own_database() {
+        assert_eq!(
+            instance_container("myground-immich-db", Some("immich"), "immich-2"),
+            "myground-immich-2-db"
+        );
+        assert_eq!(
+            instance_container("myground-immich-db", None, "immich"),
+            "myground-immich-db"
+        );
+    }
+
+    #[test]
+    fn finds_the_service_running_a_container() {
+        let compose = "services:\n  immich-server:\n    container_name: myground-immich-server\n  immich-db:\n    image: postgres\n    container_name: myground-immich-db\n";
+        assert_eq!(
+            compose_service_for_container(compose, "myground-immich-db").as_deref(),
+            Some("immich-db")
+        );
+        assert_eq!(compose_service_for_container(compose, "nope"), None);
+    }
 
     #[test]
     fn parse_snapshot_json() {

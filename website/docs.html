@@ -569,7 +569,7 @@
 <ul>
   <li><strong>Start / Stop</strong> — Toggle the app's containers</li>
   <li><strong>Manage</strong> — View logs, storage, backup config, health status</li>
-  <li><strong>Remove</strong> — Stop containers and delete app data</li>
+  <li><strong>Remove</strong> — Stop the app and delete its containers. Its data files, passwords, storage folders and backup jobs are kept, so installing it again picks up its old data and its snapshots stay on the Backups page</li>
   <li><strong>Rename</strong> — Change the display name</li>
   <li><strong>Open</strong> — Access the app's web UI (via LAN, Tailscale, or Cloudflare)</li>
 </ul>
@@ -653,11 +653,13 @@
 
 <p>Browse all snapshots in the <strong>Backups</strong> page. Click a snapshot to see its files, then restore it.</p>
 
-<p><strong>File restore:</strong> Choose a target directory and restore the snapshot's files there. If restoring to the original location, you'll be asked to confirm (data will be overwritten).</p>
+<p><strong>File restore:</strong> Restoring writes the snapshot's files straight into the folder you choose, so restoring to the original location (the default) puts every file back where the app expects it. Files that exist in both places are overwritten and files the snapshot doesn't have are left alone, which is why MyGround asks you to confirm first.</p>
 
-<p><strong>Database restore:</strong> For database snapshots (PostgreSQL, MariaDB), MyGround extracts the dump from the snapshot, wipes the existing database, and imports the backup. A confirmation is required since this replaces all current data.</p>
+<p><strong>Database restore:</strong> For database snapshots (PostgreSQL, MariaDB), MyGround extracts the dump from the snapshot and stops the app, so nothing holds the database open. It then starts only the database container, wipes the existing database, imports the dump and puts the app back the way it was: running if it was running, stopped if it was stopped. A confirmation is required since this replaces all current data.</p>
 
-<p>Restore progress (extracting, wiping, importing) is shown in real-time.</p>
+<p>Restore progress (extracting, importing) is shown in real-time.</p>
+
+<p><strong>Bringing back a removed app:</strong> removing an app keeps its backup jobs and backup password, so its snapshots stay on the Backups page. Install the app again (it reuses its old passwords, storage folders and backup jobs), restore its file snapshots to their original locations, then restore its database snapshot. For Immich, that brings back the same accounts, photos and albums.</p>
 
 <p>CLI restore:</p>
 <pre><code><span class="prompt">$</span> myground backup snapshots
@@ -775,7 +777,7 @@
 <span class="prompt">$</span> myground app install <span class="val">groceries</span> <span class="flag">--var</span> <span class="val">GROCERIES_ADMIN_USER=me</span>  <span class="comment"># Set an install variable</span>
 <span class="prompt">$</span> myground app start <span class="val">jellyfin</span>             <span class="comment"># Start app containers</span>
 <span class="prompt">$</span> myground app stop <span class="val">jellyfin</span>              <span class="comment"># Stop app containers</span>
-<span class="prompt">$</span> myground app remove <span class="val">jellyfin</span>            <span class="comment"># Remove app and data</span>
+<span class="prompt">$</span> myground app remove <span class="val">jellyfin</span>            <span class="comment"># Remove app (keeps data and backups)</span>
 
 <span class="comment"># Backups</span>
 <span class="prompt">$</span> myground backup configure <span class="val">REPO</span> <span class="val">PASSWORD</span> <span class="comment"># Set backup destination</span>

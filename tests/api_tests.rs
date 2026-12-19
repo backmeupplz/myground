@@ -652,6 +652,66 @@ async fn app_backup_snapshots_not_installed_returns_400() {
 }
 
 #[tokio::test]
+async fn removed_app_keeps_its_snapshots_listed() {
+    let (app, cookie, data_dir) = app_authed_with_dir();
+    let kept = myground::config::InstalledAppState {
+        installed: false,
+        storage_paths: [(
+            "library".to_string(),
+            "/mnt/data/immich/library/".to_string(),
+        )]
+        .into(),
+        backup_jobs: vec![myground::config::BackupJob {
+            id: "job1".to_string(),
+            destination_type: "local".to_string(),
+            ..Default::default()
+        }],
+        backup_password: Some("restic-pw".to_string()),
+        ..Default::default()
+    };
+    myground::config::save_app_state(&data_dir, "immich", &kept).unwrap();
+
+    // No Docker in tests, so the repo can't be read: an empty list, not "not installed".
+    let (status, json) = get_auth(app.clone(), "/api/apps/immich/backup/snapshots", &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json.is_array());
+
+    let (_, apps) = get_auth(app, "/api/apps", &cookie).await;
+    let immich = apps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "immich")
+        .unwrap();
+    assert_eq!(immich["installed"], false);
+    assert_eq!(immich["kept_backups"], true);
+    let library = immich["storage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "library")
+        .unwrap();
+    assert_eq!(library["host_path"], "/mnt/data/immich/library/");
+}
+
+#[tokio::test]
+async fn install_backup_step_creates_only_the_picked_jobs() {
+    let (app, cookie, data_dir) = app_authed_with_dir();
+    mark_installed(&data_dir, "immich");
+    // What the install modal sends when only a local backup was picked
+    let body = r#"{"enabled":true,"local":[{}],"remote":[]}"#;
+    let (status, _) = put_json_auth(app, "/api/apps/immich/backup", body, &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    let st = myground::config::load_app_state(&data_dir, "immich").unwrap();
+    let kinds: Vec<_> = st
+        .backup_jobs
+        .iter()
+        .map(|j| j.destination_type.as_str())
+        .collect();
+    assert_eq!(kinds, ["local"]);
+}
+
+#[tokio::test]
 async fn app_backup_run_not_installed_returns_400() {
     let (app, cookie) = app_authed();
     let (status, json) = post_auth(app, "/api/apps/whoami/backup/run", &cookie).await;

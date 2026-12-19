@@ -165,7 +165,10 @@ export function InstallModal({
 
       if (backupConfig.local.length > 0 || backupConfig.remote.length > 0) {
         try {
-          await api.updateAppBackup(id, backupConfig);
+          // Reinstalling a removed app brings back the backup jobs it kept;
+          // replacing them could orphan snapshots in a custom destination.
+          const kept = await api.getAppBackup(id).catch(() => null);
+          if (!kept?.enabled) await api.updateAppBackup(id, backupConfig);
         } catch {
           // Non-fatal
         }

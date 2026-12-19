@@ -40,7 +40,7 @@ export function SnapshotDetail({ id }: Props) {
     (async () => {
       try {
         const apps = await api.apps();
-        const backupApps = apps.filter((a) => a.installed && a.backup_supported);
+        const backupApps = apps.filter((a) => (a.installed || a.kept_backups) && a.backup_supported);
         for (const app of backupApps) {
           try {
             const snaps = await api.appBackupSnapshots(app.id);

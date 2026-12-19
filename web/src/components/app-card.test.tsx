@@ -15,6 +15,7 @@ const baseApp: AppInfo = {
   icon: "globe",
   category: "utilities",
   installed: false,
+  kept_backups: false,
   has_storage: false,
   backup_supported: true,
   containers: [],

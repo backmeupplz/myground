@@ -160,8 +160,8 @@ async fn backup_and_restore_files() {
         .await
         .expect("restore_snapshot failed");
 
-    // Verify restored contents (restic restores under the original mount path /data)
-    let restored_hello = restore_dir.join("data/hello.txt");
+    // The files land in the target itself, the way they sat in the backed-up folder
+    let restored_hello = restore_dir.join("hello.txt");
     assert!(
         restored_hello.exists(),
         "restored hello.txt should exist at {}",
@@ -172,14 +172,14 @@ async fn backup_and_restore_files() {
         "Hello, world!"
     );
 
-    let restored_nested = restore_dir.join("data/subdir/nested.txt");
+    let restored_nested = restore_dir.join("subdir/nested.txt");
     assert!(restored_nested.exists(), "restored nested.txt should exist");
     assert_eq!(
         std::fs::read_to_string(&restored_nested).unwrap(),
         "nested content"
     );
 
-    let restored_bin = restore_dir.join("data/data.bin");
+    let restored_bin = restore_dir.join("data.bin");
     assert_eq!(
         std::fs::read(&restored_bin).unwrap(),
         vec![0u8, 1, 2, 3, 4, 5, 6, 7]
@@ -472,32 +472,212 @@ async fn full_job_lifecycle() {
         .await
         .expect("restore failed");
 
-    // Find hello.txt in restored tree (restic restores under original paths)
-    let find_hello = find_file_recursive(&restore_dir, "hello.txt");
-    assert!(
-        find_hello.is_some(),
-        "hello.txt should exist in restored tree"
+    // Restoring to the original folder puts the files back in place
+    assert_eq!(
+        std::fs::read_to_string(restore_dir.join("hello.txt")).unwrap(),
+        "Hello, world!"
     );
     assert_eq!(
-        std::fs::read_to_string(find_hello.unwrap()).unwrap(),
-        "Hello, world!"
+        std::fs::read_to_string(restore_dir.join("subdir/nested.txt")).unwrap(),
+        "nested content"
     );
 }
 
-/// Recursively find a file by name.
-fn find_file_recursive(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.file_name().map(|n| n == name).unwrap_or(false) {
-                return Some(path);
-            }
-            if path.is_dir() {
-                if let Some(found) = find_file_recursive(&path, name) {
-                    return Some(found);
-                }
-            }
+// ── Database restore ────────────────────────────────────────────────────────
+
+const DB_APP: &str = "w1677-e2edb";
+const DB_CONTAINER: &str = "myground-w1677-e2edb-db";
+
+/// A database plus a client that holds a session open, like immich-server does.
+const DB_COMPOSE: &str = r#"services:
+  db:
+    image: postgres:16-alpine
+    container_name: myground-w1677-e2edb-db
+    environment:
+      POSTGRES_PASSWORD: pw
+      POSTGRES_DB: appdb
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  holder:
+    image: postgres:16-alpine
+    container_name: myground-w1677-e2edb-holder
+    environment:
+      PGPASSWORD: pw
+    command: sh -c 'until psql -h db -U postgres -d appdb -c "select pg_sleep(100000)"; do sleep 1; done'
+    depends_on:
+      - db
+volumes:
+  pgdata:
+"#;
+
+async fn docker(args: &[&str]) -> String {
+    let (out, err, ok) = backup::run_docker_raw(args).await.unwrap();
+    assert!(ok, "docker {args:?} failed: {err}");
+    out
+}
+
+async fn compose(dir: &std::path::Path, args: &[&str]) {
+    let out = tokio::process::Command::new("docker")
+        .arg("compose")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "compose {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+async fn psql(sql: &str) -> String {
+    let mut out = String::new();
+    for _ in 0..30 {
+        let (o, _, ok) = backup::run_docker_raw(&[
+            "exec",
+            DB_CONTAINER,
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "appdb",
+            "-tAc",
+            sql,
+        ])
+        .await
+        .unwrap();
+        if ok {
+            return o.trim().to_string();
         }
+        out = o;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    None
+    panic!("psql never answered: {out}");
+}
+
+async fn restore_db(base: &std::path::Path, snapshot_id: &str, config: &BackupConfig) {
+    let progress = Arc::new(RwLock::new(HashMap::new()));
+    let db = backup::DbRestore {
+        base: base.to_path_buf(),
+        app_id: DB_APP.to_string(),
+        container: DB_CONTAINER.to_string(),
+        restore_command: "psql -U postgres < /tmp/db.sql".to_string(),
+        dump_file: "db.sql".to_string(),
+        // No WITH (FORCE): the holder must be stopped for this to work.
+        wipe_command: Some(
+            "psql -U postgres -d postgres -c 'DROP DATABASE IF EXISTS appdb;'".to_string(),
+        ),
+    };
+    backup::restore_with_progress("r1", snapshot_id, config, &progress, Some(db), None).await;
+    let p = progress.read().unwrap()["r1"].clone();
+    assert_eq!(p.status, "succeeded", "{:?}", p.log_lines);
+}
+
+/// A DB restore works with the app running (sessions held open) and with it
+/// stopped (`compose down`, no containers), and leaves the app as it found it.
+#[tokio::test]
+#[ignore]
+async fn database_restore_running_and_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let svc_dir = base.join("apps").join(DB_APP);
+    std::fs::create_dir_all(&svc_dir).unwrap();
+    std::fs::write(svc_dir.join("docker-compose.yml"), DB_COMPOSE).unwrap();
+    // Leftovers of an interrupted run
+    let _ = backup::run_docker_raw(&[
+        "rm",
+        "-f",
+        DB_CONTAINER,
+        "myground-w1677-e2edb-holder",
+        "w1677-e2edb-cp",
+    ])
+    .await;
+    let _ = backup::run_docker_raw(&["volume", "rm", "w1677-e2edb-dump"]).await;
+    let st = InstalledAppState {
+        installed: true,
+        ..Default::default()
+    };
+    myground::config::save_app_state(base, DB_APP, &st).unwrap();
+    let config = test_backup_config(&base.join("repo"));
+    backup::init_repo(&config).await.unwrap();
+
+    compose(&svc_dir, &["up", "-d"]).await;
+    psql("create table photos (name text); insert into photos values ('kept.jpg')").await;
+
+    // Dump and back it up the way a backup job does
+    let dump_dir = base.join("dump");
+    backup::dump_database(
+        DB_CONTAINER,
+        "pg_dumpall -U postgres",
+        "db.sql",
+        &dump_dir.to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    // Back up through a named volume: Docker Desktop's macOS file sharing fails
+    // restic's O_NOATIME reads, while `docker cp` and restores work everywhere.
+    let vol = "w1677-e2edb-dump";
+    docker(&["volume", "create", vol]).await;
+    docker(&[
+        "create",
+        "--name",
+        "w1677-e2edb-cp",
+        "-v",
+        &format!("{vol}:/data"),
+        "alpine",
+    ])
+    .await;
+    docker(&[
+        "cp",
+        &dump_dir.join("db.sql").to_string_lossy(),
+        "w1677-e2edb-cp:/data/db.sql",
+    ])
+    .await;
+    docker(&["rm", "w1677-e2edb-cp"]).await;
+    let mounts = vec![(vol.to_string(), "/data:ro".to_string())];
+    backup::run_restic(&["backup", "/data", "--json"], &config, &mounts)
+        .await
+        .unwrap();
+    docker(&["volume", "rm", vol]).await;
+    let snap = backup::list_snapshots(&config).await.unwrap()[0].id.clone();
+
+    // A restore puts the dump straight into the target, not into <target>/data
+    let restored = base.join("restored");
+    backup::restore_snapshot(&restored.to_string_lossy(), &snap, &config)
+        .await
+        .unwrap();
+    assert!(restored.join("db.sql").is_file());
+
+    // Running, with a session held open
+    psql("insert into photos values ('later.jpg')").await;
+    restore_db(base, &snap, &config).await;
+    assert_eq!(
+        psql("select string_agg(name, ',') from photos").await,
+        "kept.jpg"
+    );
+    let holder = docker(&[
+        "inspect",
+        "-f",
+        "{{.State.Running}}",
+        "myground-w1677-e2edb-holder",
+    ])
+    .await;
+    assert_eq!(holder.trim(), "true", "app is running again");
+
+    // Stopped the way Stop does it
+    psql("insert into photos values ('later.jpg')").await;
+    compose(&svc_dir, &["down"]).await;
+    restore_db(base, &snap, &config).await;
+    let (_, _, exists) = backup::run_docker_raw(&["inspect", DB_CONTAINER])
+        .await
+        .unwrap();
+    assert!(!exists, "app is stopped again");
+    compose(&svc_dir, &["up", "-d"]).await;
+    assert_eq!(
+        psql("select string_agg(name, ',') from photos").await,
+        "kept.jpg"
+    );
+
+    compose(&svc_dir, &["down", "-v"]).await;
 }

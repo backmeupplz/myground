@@ -244,11 +244,13 @@ fn deserialize_one_or_many<'de, D>(deserializer: D) -> Result<Vec<BackupConfig>,
 where
     D: Deserializer<'de>,
 {
+    // Many first: serde reads `[]` as a struct with every field defaulted,
+    // so One would turn an empty list into one blank destination.
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum OneOrMany {
-        One(BackupConfig),
         Many(Vec<BackupConfig>),
+        One(BackupConfig),
     }
     match OneOrMany::deserialize(deserializer)? {
         OneOrMany::One(s) => Ok(vec![s]),
@@ -650,6 +652,22 @@ pub fn list_installed_apps(base: &Path) -> Vec<String> {
 
 /// List all installed app IDs with their loaded state (single-pass).
 pub fn list_installed_apps_with_state(base: &Path) -> Vec<(String, InstalledAppState)> {
+    list_app_states(base)
+        .into_iter()
+        .filter(|(_, s)| s.installed)
+        .collect()
+}
+
+/// Installed apps plus removed ones that kept backup jobs (Remove keeps their
+/// state so their snapshots stay readable).
+pub fn list_apps_with_backups(base: &Path) -> Vec<(String, InstalledAppState)> {
+    list_app_states(base)
+        .into_iter()
+        .filter(|(_, s)| s.installed || !s.backup_jobs.is_empty())
+        .collect()
+}
+
+fn list_app_states(base: &Path) -> Vec<(String, InstalledAppState)> {
     let apps_dir = base.join("apps");
     let Ok(entries) = std::fs::read_dir(apps_dir) else {
         return Vec::new();
@@ -662,11 +680,7 @@ pub fn list_installed_apps_with_state(base: &Path) -> Vec<(String, InstalledAppS
         .filter_map(|e| {
             let id = e.file_name().to_string_lossy().to_string();
             let state = load_app_state(base, &id).ok()?;
-            if state.installed {
-                Some((id, state))
-            } else {
-                None
-            }
+            Some((id, state))
         })
         .collect()
 }
@@ -1171,6 +1185,18 @@ s3_secret_key = "SK2"
         assert_eq!(backup.local[0].repository.as_deref(), Some("/backups/a"));
         assert_eq!(backup.local[1].repository.as_deref(), Some("/backups/b"));
         assert_eq!(backup.remote.len(), 2);
+    }
+
+    #[test]
+    fn app_backup_config_empty_list_adds_no_destination() {
+        // The install modal sends `remote: []` when only local backups were picked.
+        let cfg: AppBackupConfig =
+            serde_json::from_str(r#"{"enabled":true,"local":[{}],"remote":[]}"#).unwrap();
+        assert_eq!(cfg.local.len(), 1);
+        assert!(cfg.remote.is_empty());
+        let one: AppBackupConfig =
+            serde_json::from_str(r#"{"local":{"repository":"/b"}}"#).unwrap();
+        assert_eq!(one.local[0].repository.as_deref(), Some("/b"));
     }
 
     #[test]

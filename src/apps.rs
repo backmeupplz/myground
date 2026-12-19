@@ -894,8 +894,58 @@ pub fn install_app_setup(
     let instance_id = resolve_instance_id(base, app_id)?;
     let port = allocate_port(base)?;
 
+    // A removed app keeps its state: reuse its env, storage paths and backups.
+    let kept_path = config::app_dir(base, &instance_id).join("state.toml");
+    // An unreadable kept state is refused, not overwritten: it holds the
+    // restic password that keeps the app's snapshots readable.
+    let kept = if kept_path.exists() {
+        Some(config::load_app_state(base, &instance_id)?)
+    } else {
+        None
+    };
+
+    // Validate storage path against traversal
+    if let Some(sp) = storage_path {
+        config::validate_storage_path(sp)?;
+    }
+
+    // Build storage path overrides — no myground/ prefix, just volume subdirs.
+    // Without a path, a removed app's kept data is where it goes back to.
+    let mut storage_overrides = match (storage_path, &kept) {
+        (None, Some(k)) => k.storage_paths.clone(),
+        _ => HashMap::new(),
+    };
+    if let Some(sp) = storage_path {
+        let sp = sp.trim_end_matches('/');
+        for vol in &def.storage {
+            storage_overrides.insert(vol.name.clone(), format!("{sp}/{}/", vol.name));
+        }
+    }
+
+    // Resolve storage directories (created once the compose file checks out)
+    let global_config = config::load_global_config(base).unwrap_or_default();
+    let pre_state = InstalledAppState {
+        storage_paths: storage_overrides.clone(),
+        ..Default::default()
+    };
+    let storage_env =
+        config::resolve_storage_paths(base, &instance_id, def, &global_config, &pre_state);
+
+    // The reinstall goes back into the removed app's kept folders.
+    let reuses_kept_data = kept.as_ref().is_some_and(|k| {
+        let kept_env = config::resolve_storage_paths(base, &instance_id, def, &global_config, k);
+        def.storage.iter().all(|vol| {
+            let key = format!("STORAGE_{}", vol.name);
+            let trim = |p: &String| p.trim_end_matches('/').to_string();
+            kept_env.get(&key).map(trim) == storage_env.get(&key).map(trim)
+        })
+    });
+
     // Build env overrides with allocated port + install variables
-    let mut env_overrides = HashMap::new();
+    let mut env_overrides = kept
+        .as_ref()
+        .map(|k| k.env_overrides.clone())
+        .unwrap_or_default();
     env_overrides.insert("EXIT_PORT".to_string(), port.to_string());
     if let Some(vars) = variables {
         for (k, v) in vars {
@@ -904,6 +954,20 @@ pub fn install_app_setup(
             let Some(iv) = def.install_variables.iter().find(|iv| iv.key == *k) else {
                 return Err(AppError::Invalid(format!("{app_id} has no variable {k}")));
             };
+            // The kept data (and any database dump restored later) holds the
+            // old password, so a new one would lock the app out of it. A hashed
+            // admin token lives only in the env, so a new one replaces it, and
+            // so does any password when the app starts over in a new folder.
+            if iv.input_type == "password"
+                && !iv.hash
+                && reuses_kept_data
+                && kept
+                    .as_ref()
+                    .and_then(|s| s.env_overrides.get(k))
+                    .is_some_and(|old| !old.is_empty())
+            {
+                continue;
+            }
             compose::validate_env_value(v)?;
             // Path-type variables are used as Docker bind-mount volumes — validate
             // them the same way we validate storage paths to block sensitive dirs.
@@ -924,29 +988,6 @@ pub fn install_app_setup(
             env_overrides.insert(k.clone(), v);
         }
     }
-
-    // Validate storage path against traversal
-    if let Some(sp) = storage_path {
-        config::validate_storage_path(sp)?;
-    }
-
-    // Build storage path overrides — no myground/ prefix, just volume subdirs
-    let mut storage_overrides = HashMap::new();
-    if let Some(sp) = storage_path {
-        let sp = sp.trim_end_matches('/');
-        for vol in &def.storage {
-            storage_overrides.insert(vol.name.clone(), format!("{sp}/{}/", vol.name));
-        }
-    }
-
-    // Resolve storage directories (created once the compose file checks out)
-    let global_config = config::load_global_config(base).unwrap_or_default();
-    let pre_state = InstalledAppState {
-        storage_paths: storage_overrides.clone(),
-        ..Default::default()
-    };
-    let storage_env =
-        config::resolve_storage_paths(base, &instance_id, def, &global_config, &pre_state);
 
     // Build full environment
     let mut merged_env = compose::merge_env(&def.defaults, &env_overrides);
@@ -1034,10 +1075,13 @@ pub fn install_app_setup(
         display_name: display_name
             .map(|s| s.to_string())
             .or_else(|| auto_display_name(app_id, &instance_id, &def.metadata.name)),
-        backup_jobs: Vec::new(),
+        backup_jobs: kept
+            .as_ref()
+            .map(|k| k.backup_jobs.clone())
+            .unwrap_or_default(),
         _backup_legacy: None,
-        backup_password: None,
-        last_backup_at: None,
+        backup_password: kept.as_ref().and_then(|k| k.backup_password.clone()),
+        last_backup_at: kept.as_ref().and_then(|k| k.last_backup_at.clone()),
         tailscale_disabled: false,
         tailscale_hostname: None,
         lan_accessible: false,
@@ -1051,7 +1095,10 @@ pub fn install_app_setup(
         extra_folders: Vec::new(),
         app_links: auto_link(base, app_id, def),
         credentials_dismissed: false,
-        escaped_values: true,
+        // Kept values render the way the kept data got them.
+        escaped_values: kept
+            .as_ref()
+            .is_none_or(|k| k.escaped_values || k.env_overrides.is_empty()),
     };
     config::save_app_state(base, &instance_id, &state)?;
 
@@ -1143,16 +1190,36 @@ pub async fn remove_app(base: &Path, app_id: &str) -> Result<(), AppError> {
         }
     }
 
-    // Remove app metadata files; best-effort remove the whole directory
-    if std::fs::remove_dir_all(&svc_dir).is_err() {
-        let mut cleared = config::InstalledAppState::default();
-        cleared.installed = false;
-        let _ = config::save_app_state(base, app_id, &cleared);
-        let _ = std::fs::remove_file(svc_dir.join("docker-compose.yml"));
-        let _ = std::fs::remove_file(svc_dir.join(".env"));
-    }
+    keep_removed_app(base, app_id, state)
+}
 
-    Ok(())
+/// Delete a removed app's files but keep its data (`volumes/`) and its state,
+/// marked not installed: the backup jobs and restic password keep its snapshots
+/// readable, and its install env (database passwords baked into the kept data)
+/// is what a reinstall reuses.
+fn keep_removed_app(
+    base: &Path,
+    app_id: &str,
+    mut state: InstalledAppState,
+) -> Result<(), AppError> {
+    let svc_dir = config::app_dir(base, app_id);
+    for entry in std::fs::read_dir(&svc_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name == "state.toml" || name == "volumes" {
+            continue;
+        }
+        let path = entry.path();
+        // Best-effort: a container may have left root-owned files behind.
+        let _ = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+    }
+    state.installed = false;
+    state.port = None;
+    state.domain = None;
+    config::save_app_state(base, app_id, &state)
 }
 
 /// Nuke everything: stop all apps, remove all containers, delete all data.
@@ -1541,6 +1608,135 @@ mod tests {
             env.contains(r#"GROCERIES_ADMIN_PASSWORD="p\"a\\ss'w #d\$""#),
             "{env}"
         );
+    }
+
+    #[test]
+    fn remove_keeps_backups_and_reinstall_reuses_the_kept_env() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let install = |pw: &str| {
+            let vars = HashMap::from([("IMMICH_DB_PASSWORD".to_string(), pw.to_string())]);
+            install_app_setup(base, &registry, "immich", None, Some(&vars), None, None).unwrap()
+        };
+        install("first-password");
+        let mut st = config::load_app_state(base, "immich").unwrap();
+        st.backup_jobs = vec![crate::testutil::dummy_backup_job("job1")];
+        st.backup_password = Some("restic-pw".to_string());
+        config::save_app_state(base, "immich", &st).unwrap();
+        let svc_dir = config::app_dir(base, "immich");
+        let library = std::path::PathBuf::from(&st.storage_paths["library"]);
+        std::fs::write(library.join("photo.jpg"), "jpg").unwrap();
+
+        keep_removed_app(base, "immich", st).unwrap();
+        assert!(!svc_dir.join("docker-compose.yml").exists());
+        assert!(!svc_dir.join(".env").exists());
+        assert!(library.join("photo.jpg").exists(), "data stays");
+        let kept = config::load_app_state(base, "immich").unwrap();
+        assert!(!kept.installed);
+        assert_eq!(kept.backup_jobs.len(), 1);
+        assert_eq!(kept.backup_password.as_deref(), Some("restic-pw"));
+        assert!(config::list_installed_apps(base).is_empty());
+        assert_eq!(config::list_apps_with_backups(base).len(), 1);
+
+        // The install modal always sends a fresh password.
+        let again = install("second-password");
+        assert_eq!(again.instance_id, "immich");
+        let st = config::load_app_state(base, "immich").unwrap();
+        assert!(st.installed);
+        assert_eq!(st.env_overrides["IMMICH_DB_PASSWORD"], "first-password");
+        assert_eq!(st.backup_jobs.len(), 1);
+        assert_eq!(st.backup_password.as_deref(), Some("restic-pw"));
+        assert_eq!(st.storage_paths["library"], library.to_string_lossy());
+        let env = std::fs::read_to_string(svc_dir.join(".env")).unwrap();
+        assert!(env.contains("first-password"), "{env}");
+    }
+
+    #[test]
+    fn reinstall_takes_a_new_hashed_admin_token() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let install = |token: &str| {
+            let vars = HashMap::from([("ADMIN_TOKEN".to_string(), token.to_string())]);
+            install_app_setup(
+                base,
+                &registry,
+                "vaultwarden",
+                None,
+                Some(&vars),
+                None,
+                None,
+            )
+            .unwrap();
+            config::load_app_state(base, "vaultwarden")
+                .unwrap()
+                .env_overrides["ADMIN_TOKEN"]
+                .clone()
+        };
+        let first = install("first-token");
+        let st = config::load_app_state(base, "vaultwarden").unwrap();
+        keep_removed_app(base, "vaultwarden", st).unwrap();
+        let second = install("second-token");
+        assert_ne!(first, second);
+        use argon2::PasswordVerifier;
+        let hash = argon2::PasswordHash::new(&second).unwrap();
+        assert!(
+            argon2::Argon2::default()
+                .verify_password(b"second-token", &hash)
+                .is_ok(),
+            "the token the user was just shown must work"
+        );
+    }
+
+    #[test]
+    fn reinstall_into_a_new_folder_takes_the_new_password() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let vars = |pw: &str| HashMap::from([("IMMICH_DB_PASSWORD".to_string(), pw.to_string())]);
+        install_app_setup(
+            base,
+            &registry,
+            "immich",
+            None,
+            Some(&vars("old")),
+            None,
+            None,
+        )
+        .unwrap();
+        let st = config::load_app_state(base, "immich").unwrap();
+        keep_removed_app(base, "immich", st).unwrap();
+        let fresh = base.join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        install_app_setup(
+            base,
+            &registry,
+            "immich",
+            Some(&fresh.to_string_lossy()),
+            Some(&vars("new")),
+            None,
+            None,
+        )
+        .unwrap();
+        let st = config::load_app_state(base, "immich").unwrap();
+        assert_eq!(st.env_overrides["IMMICH_DB_PASSWORD"], "new");
+    }
+
+    #[test]
+    fn reinstall_refuses_an_unreadable_kept_state() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let app_dir = config::app_dir(base, "immich");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("state.toml"), "not = [valid").unwrap();
+        let vars = HashMap::from([("IMMICH_DB_PASSWORD".to_string(), "pw".to_string())]);
+        assert!(
+            install_app_setup(base, &registry, "immich", None, Some(&vars), None, None).is_err()
+        );
+        let kept = std::fs::read_to_string(app_dir.join("state.toml")).unwrap();
+        assert_eq!(kept, "not = [valid");
     }
 
     #[test]
