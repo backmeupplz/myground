@@ -74,6 +74,8 @@ enum Commands {
     },
     /// Destroy everything: stop all containers, remove all data, clean slate
     Nuke,
+    /// Email feedback to MyGround's developers: opens your mail app with the version and system filled in
+    Feedback,
 }
 
 #[derive(Subcommand)]
@@ -318,6 +320,40 @@ fn require_backup_config(base: &Path) -> myground::config::BackupConfig {
     }
 }
 
+/// `myground feedback`: the mail app with the email filled in where there's a desktop to open it, and always the
+/// address, details and link to paste, since an opener can't tell whether a mail app took the link (and on a server
+/// over SSH, the usual case, there's none).
+fn cmd_feedback() {
+    let f = myground::feedback::feedback(&myground::feedback::this_machine());
+    // spawn, not status: xdg-open may wait for the app it starts.
+    let open = |cmd: &str| {
+        std::process::Command::new(cmd)
+            .arg(&f.url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    };
+    // Over SSH (even with X forwarding) a mail app would open on the wrong screen, or a terminal browser in this shell.
+    let ssh = std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
+    let desktop =
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let opened = !ssh
+        && match std::env::consts::OS {
+            "macos" => open("open"),
+            _ => desktop && open("xdg-open"),
+        };
+    if opened {
+        println!(
+            "Your mail app should open with an email to MyGround's developers. Write above the line and send it.\nIf it doesn't, send your feedback to this address, with these details below it:\n"
+        );
+    } else {
+        println!("Send your feedback to this address, with these details below it:\n");
+    }
+    println!("{}\n{}", f.text, f.url);
+}
+
 /// Exit with an error message.
 fn fatal(msg: impl std::fmt::Display) -> ! {
     eprintln!("{msg}");
@@ -342,6 +378,8 @@ async fn main() {
         .or_else(|| std::env::var("MYGROUND_API_KEY").ok());
 
     match cli.command {
+        // Needs no data dir and no login: it has to work on a broken install too.
+        Some(Commands::Feedback) => cmd_feedback(),
         Some(Commands::Start {
             port,
             address,

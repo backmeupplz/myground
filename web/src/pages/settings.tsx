@@ -13,6 +13,7 @@ import { PathPicker } from "../components/path-picker";
 import { Field } from "../components/field";
 import { AwsSetupForm } from "../components/aws-setup-form";
 import { VpnConfigForm } from "../components/vpn-config-form";
+import { sendFeedback } from "../utils/feedback";
 
 interface Props {
   path?: string;
@@ -640,6 +641,22 @@ export function Settings({ onLogout }: Props) {
         ) : (
           <p class="text-xs text-gray-500">No API keys created yet.</p>
         )}
+      </section>
+
+      {/* Feedback */}
+      <section class="mt-8 pt-8 border-t border-gray-800">
+        <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wide mb-3">
+          Feedback
+        </h2>
+        <p class="text-xs text-gray-500 mb-3">
+          Tell us what works, what doesn't and what you'd like next. Your mail app opens with MyGround's version and your browser filled in.
+        </p>
+        <button
+          class="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-gray-300 text-sm rounded"
+          onClick={sendFeedback}
+        >
+          Send feedback…
+        </button>
       </section>
 
       {/* Account */}

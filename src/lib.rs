@@ -10,6 +10,7 @@ pub mod config;
 pub mod disk;
 pub mod docker;
 pub mod error;
+pub mod feedback;
 pub mod gpu;
 pub mod linking;
 pub mod netns;

@@ -1,5 +1,6 @@
 import { useState } from "preact/hooks";
 import { api } from "../api";
+import { FeedbackLink } from "../components/feedback-link";
 
 interface Props {
   onLogin: () => void;
@@ -71,6 +72,7 @@ export function Login({ onLogin }: Props) {
             {loading ? "Signing in..." : "Sign In"}
           </button>
         </form>
+        <FeedbackLink />
       </div>
     </div>
   );

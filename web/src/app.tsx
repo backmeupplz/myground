@@ -12,6 +12,7 @@ import { Updates } from "./pages/updates";
 import { Setup } from "./pages/setup";
 import { Login } from "./pages/login";
 import { Sidebar } from "./components/sidebar";
+import { FeedbackLink } from "./components/feedback-link";
 
 type AuthState = "loading" | "setup" | "login" | "authenticated";
 
@@ -53,8 +54,9 @@ export function App() {
 
   if (authState === "loading") {
     return (
-      <div class="min-h-screen bg-gray-950 flex items-center justify-center">
+      <div class="min-h-screen bg-gray-950 flex flex-col items-center justify-center">
         <p class="text-gray-500">Connecting...</p>
+        <FeedbackLink />
       </div>
     );
   }
@@ -151,8 +153,9 @@ export function App() {
             <Settings path="/settings" onLogout={handleLogout} />
           </Router>
         ) : (
-          <div class="flex-1 flex items-center justify-center">
+          <div class="flex-1 flex flex-col items-center justify-center">
             <p class="text-gray-500">Connecting...</p>
+            <FeedbackLink />
           </div>
         )}
       </div>

@@ -13,6 +13,7 @@ import { TailscaleGuide } from "../components/tailscale-guide";
 import { VariableField } from "../components/variable-field";
 import { Field } from "../components/field";
 import { AwsSetupForm } from "../components/aws-setup-form";
+import { FeedbackLink } from "../components/feedback-link";
 
 interface Props {
   onComplete: () => void;
@@ -1664,6 +1665,7 @@ export function Setup({ onComplete }: Props) {
             </button>
           </div>
         )}
+        <FeedbackLink />
       </div>
     </div>
   );
