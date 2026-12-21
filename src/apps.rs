@@ -1014,10 +1014,15 @@ pub fn install_app_setup(
         }
     }
 
+    // A reinstall keeps the removed app's network settings.
+    let tailscale_disabled = kept.as_ref().is_some_and(|k| k.tailscale_disabled);
+    let tailscale_hostname = kept.as_ref().and_then(|k| k.tailscale_hostname.clone());
     if uses_public_url(def) {
         let pre_public_state = InstalledAppState {
             storage_paths: storage_overrides.clone(),
             display_name: display_name.map(|s| s.to_string()),
+            tailscale_disabled,
+            tailscale_hostname: tailscale_hostname.clone(),
             ..Default::default()
         };
         insert_public_urls(
@@ -1026,8 +1031,15 @@ pub fn install_app_setup(
         );
     }
 
-    // Default to localhost-only binding (security hardening)
-    merged_env.insert("BIND_IP".to_string(), "127.0.0.1".to_string());
+    // Default to localhost-only binding (security hardening), or the LAN
+    // Access a removed app had.
+    let lan_accessible = kept.as_ref().is_some_and(|k| k.lan_accessible);
+    let bind_ip = if lan_accessible {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    merged_env.insert("BIND_IP".to_string(), bind_ip.to_string());
     insert_host_ids(&mut merged_env);
 
     // For multi-instance, adjust container names in compose template
@@ -1094,10 +1106,11 @@ pub fn install_app_setup(
         _backup_legacy: None,
         backup_password: kept.as_ref().and_then(|k| k.backup_password.clone()),
         last_backup_at: kept.as_ref().and_then(|k| k.last_backup_at.clone()),
-        tailscale_disabled: false,
-        tailscale_hostname: None,
-        lan_accessible: false,
-        gpu_mode: None,
+        // Network and GPU settings come back too (its domain was unbound).
+        tailscale_disabled,
+        tailscale_hostname,
+        lan_accessible,
+        gpu_mode: kept.as_ref().and_then(|k| k.gpu_mode.clone()),
         image_digest: None,
         latest_image_digest: None,
         update_available: false,
@@ -1983,6 +1996,8 @@ mod tests {
         let mut st = config::load_app_state(base, "immich").unwrap();
         st.backup_jobs = vec![crate::testutil::dummy_backup_job("job1")];
         st.backup_password = Some("restic-pw".to_string());
+        st.lan_accessible = true;
+        st.tailscale_hostname = Some("photos".to_string());
         config::save_app_state(base, "immich", &st).unwrap();
         let svc_dir = config::app_dir(base, "immich");
         let library = std::path::PathBuf::from(&st.storage_paths["library"]);
@@ -2010,6 +2025,45 @@ mod tests {
         assert_eq!(st.storage_paths["library"], library.to_string_lossy());
         let env = std::fs::read_to_string(svc_dir.join(".env")).unwrap();
         assert!(env.contains("first-password"), "{env}");
+        assert!(st.lan_accessible, "LAN Access stays on");
+        assert_eq!(st.tailscale_hostname.as_deref(), Some("photos"));
+        let compose = std::fs::read_to_string(svc_dir.join("docker-compose.yml")).unwrap();
+        assert!(compose.contains("0.0.0.0:"), "{compose}");
+    }
+
+    #[test]
+    fn reinstall_keeps_tailscale_and_gpu_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        config::ensure_data_dir(base).unwrap();
+        let ts = config::TailscaleConfig {
+            enabled: true,
+            tailnet: Some("tail1.ts.net".to_string()),
+            ..Default::default()
+        };
+        config::save_tailscale_config(base, &ts).unwrap();
+        let def = dummy_app_def(
+            "web",
+            "services:\n  web:\n    image: x\n    environment:\n      ONE: \"${APP_PUBLIC_URL}\"\n",
+            HashMap::new(),
+            Vec::new(),
+        );
+        let registry = HashMap::from([("web".to_string(), def)]);
+        install_app_setup(base, &registry, "web", None, None, None, None).unwrap();
+        let mut st = config::load_app_state(base, "web").unwrap();
+        st.tailscale_hostname = Some("docs".to_string());
+        st.gpu_mode = Some(config::GpuMode::Nvidia);
+        keep_removed_app(base, "web", st).unwrap();
+
+        install_app_setup(base, &registry, "web", None, None, None, None).unwrap();
+        let st = config::load_app_state(base, "web").unwrap();
+        assert_eq!(st.tailscale_hostname.as_deref(), Some("docs"));
+        assert!(matches!(st.gpu_mode, Some(config::GpuMode::Nvidia)));
+        // The install-time public URL uses the kept hostname, not the default.
+        let yaml = std::fs::read_to_string(config::app_dir(base, "web").join("docker-compose.yml"))
+            .unwrap()
+            .replace('"', "");
+        assert!(yaml.contains("ONE: https://docs.tail1.ts.net\n"), "{yaml}");
     }
 
     #[test]

@@ -75,4 +75,28 @@ describe("Backups", () => {
       expect(screen.getByText(`Restore failed: ${refusal}`)).toBeTruthy();
     });
   });
+  it("lets go of Restoring... once the restore finishes", async () => {
+    const done = { restore_id: "r1", snapshot_id: "abcdef1234567890", app_id: "immich", status: "succeeded",
+      phase: "done", started_at: "2026-12-21T12:00:00Z", log_lines: [] };
+    vi.spyOn(globalThis, "fetch").mockImplementation((url) => {
+      const path = typeof url === "string" ? url : (url as Request).url;
+      const json = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body)));
+      if (path.includes("/progress")) return json(done);
+      if (path.includes("/api/backup/restore/")) return json({ restore_id: "r1" });
+      if (path.includes("/api/apps/immich/backup/snapshots"))
+        return json([{ id: "abcdef1234567890", time: "2026-12-19T03:00:00Z", paths: ["/data"], tags: ["immich/postgres"], hostname: "myground" }]);
+      if (path.includes("/api/apps"))
+        return json([{ id: "immich", name: "Immich", installed: true, kept_backups: false, backup_supported: true,
+          storage: [{ name: "postgres", host_path: "/mnt/data/immich/postgres/", is_db_dump: true }] }]);
+      return json([]);
+    });
+    render(<Backups />);
+    fireEvent.click(await screen.findByText("Restore to DB"));
+    fireEvent.input(screen.getByPlaceholderText("restore"), { target: { value: "restore" } });
+    fireEvent.click(screen.getByText("Restore to Database"));
+    expect(await screen.findByText("Restoring...")).toBeTruthy();
+    await screen.findByText("Restore completed successfully", {}, { timeout: 4000 });
+    expect(screen.queryByText("Restoring...")).toBeNull();
+    expect(screen.getByText("Restore to DB")).toBeTruthy();
+  });
 });

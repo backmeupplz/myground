@@ -17,6 +17,7 @@ const baseApp: AppInfo = {
   installed: false,
   kept_backups: false,
   kept_data: false,
+  kept_data_missing: false,
   has_storage: false,
   backup_supported: true,
   containers: [],

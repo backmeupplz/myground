@@ -192,6 +192,7 @@ export function Dashboard(_props: { path?: string }) {
           installVariables={installTarget.install_variables}
           storageVolumes={installTarget.storage_volumes}
           keptId={removed.find((a) => a.id === installId(installTarget.id))?.id}
+          keptDataMissing={removed.find((a) => a.id === installId(installTarget.id))?.kept_data_missing}
           onClose={() => setInstallTarget(null)}
           onInstalled={refetchApps}
         />

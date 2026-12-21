@@ -367,6 +367,7 @@ fn build_app_info(
         installed: svc_state.installed,
         kept_backups,
         kept_data: false,
+        kept_data_missing: false,
         has_storage: !def.storage.is_empty(),
         backup_supported: def.metadata.backup_supported,
         containers: app_containers,
@@ -472,6 +473,8 @@ pub struct AppInfo {
     /// Removed, but its state is kept (data, passwords, backup jobs): installing
     /// it again picks them back up, and a purge deletes them.
     pub kept_data: bool,
+    /// Kept, but some of its storage folders are missing now.
+    pub kept_data_missing: bool,
     pub has_storage: bool,
     pub backup_supported: bool,
     pub containers: Vec<ContainerStatus>,
@@ -719,6 +722,7 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
         }
     }
 
+    let global_config = config::load_global_config(&state.data_dir).unwrap_or_default();
     // Build AppInfo for each entry
     let mut apps: Vec<AppInfo> = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
@@ -736,6 +740,17 @@ pub async fn apps_list(State(state): State<AppState>) -> Json<Vec<AppInfo>> {
             &state.data_dir,
         ));
         apps[i].kept_data = !entry.svc_state.installed && kept_ids.contains(&entry.id);
+        if apps[i].kept_data {
+            apps[i].kept_data_missing = config::resolve_storage_paths(
+                &state.data_dir,
+                &entry.id,
+                def,
+                &global_config,
+                &entry.svc_state,
+            )
+            .values()
+            .any(|p| !std::path::Path::new(p).exists());
+        }
     }
 
     // A sidecar whose auth key was refused restart-loops forever, so say so

@@ -12,6 +12,7 @@ const mockApp: AppInfo = {
   installed: true,
   kept_backups: false,
   kept_data: false,
+  kept_data_missing: false,
   has_storage: true,
   backup_supported: true,
   containers: [

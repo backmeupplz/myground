@@ -33,6 +33,8 @@ interface Props {
   storageVolumes: StorageVolumeInfo[];
   /** The id of the removed instance this install picks back up, if any. */
   keptId?: string;
+  /** Some of the removed instance's storage folders are missing now. */
+  keptDataMissing?: boolean;
   onClose: () => void;
   onInstalled: () => void;
 }
@@ -63,6 +65,7 @@ export function InstallModal({
   installVariables,
   storageVolumes,
   keptId,
+  keptDataMissing,
   onClose,
   onInstalled,
 }: Props) {
@@ -257,11 +260,20 @@ export function InstallModal({
 
         {keptId && !["installing", "deploying", "starting"].includes(step) && (
           <div class="mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-sm text-amber-200">
-            <p>
-              MyGround kept {appName}'s data, passwords and backup jobs when it
-              was removed, and installing it again picks them back up. To start
-              fresh instead, forget them on its page first.
-            </p>
+            {keptDataMissing ? (
+              <p>
+                MyGround kept {appName}'s passwords and backup jobs when it was
+                removed, but some of its data folders are missing now, so it
+                comes back without what they held. To start fresh instead,
+                forget them on its page first.
+              </p>
+            ) : (
+              <p>
+                MyGround kept {appName}'s data, passwords and backup jobs when it
+                was removed, and installing it again picks them back up. To start
+                fresh instead, forget them on its page first.
+              </p>
+            )}
             <button
               type="button"
               class="mt-2 text-amber-300 hover:text-amber-100 underline"

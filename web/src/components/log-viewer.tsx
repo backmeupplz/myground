@@ -1,6 +1,9 @@
 import { useState, useEffect, useRef } from "preact/hooks";
 
 const MAX_LINES = 200;
+// Colour and cursor codes (CSI sequences) apps print for terminals.
+// eslint-disable-next-line no-control-regex
+const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 
 interface Props {
   appId: string;
@@ -30,7 +33,7 @@ export function LogViewer({ appId }: Props) {
       ws.onerror = () => setConnected(false);
 
       ws.onmessage = (event) => {
-        const msg = event.data as string;
+        const msg = (event.data as string).replace(ANSI, "");
         setLines((prev) => {
           // Don't repeat the same message consecutively
           if (prev.length > 0 && prev[prev.length - 1] === msg) return prev;

@@ -1149,6 +1149,7 @@ export function AppDetail({ id }: Props) {
           installVariables={app.install_variables}
           storageVolumes={app.storage_volumes}
           keptId={app.kept_data ? app.id : undefined}
+          keptDataMissing={app.kept_data_missing}
           onClose={() => setShowInstallModal(false)}
           onInstalled={() => {
             setShowInstallModal(false);

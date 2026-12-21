@@ -20,6 +20,7 @@ const mockApps: AppInfo[] = [
     installed: false,
     kept_backups: false,
     kept_data: false,
+    kept_data_missing: false,
     has_storage: false,
     backup_supported: true,
     containers: [],
@@ -52,6 +53,7 @@ const mockApps: AppInfo[] = [
     installed: true,
     kept_backups: false,
     kept_data: false,
+    kept_data_missing: false,
     has_storage: false,
     backup_supported: false,
     containers: [
@@ -160,5 +162,19 @@ describe("Dashboard", () => {
     fireEvent.click(await screen.findByText("Files"));
     fireEvent.click(await screen.findByRole("button", { name: "Forget its data first" }));
     expect(route).toHaveBeenCalledWith("/app/filebrowser-2");
+  });
+  it("says the kept data is gone when its folders were deleted", async () => {
+    const kept = { ...mockApps[1], id: "filebrowser-2", installed: false, kept_data: true, kept_data_missing: true };
+    const available = [{
+      id: "filebrowser", name: "File Browser", description: "Files", icon: "", category: "files",
+      backup_supported: false, has_health_check: false, website: "", install_variables: [],
+      storage_volumes: [], has_storage: false,
+    }];
+    mockApi([mockApps[1], kept], available);
+    render(<Dashboard />);
+    fireEvent.click(await screen.findByText("Add App"));
+    fireEvent.click(await screen.findByText("Files"));
+    expect(await screen.findByText(/some of its data folders are missing now/)).toBeTruthy();
+    expect(screen.queryByText(/kept File Browser's data/)).toBeNull();
   });
 });

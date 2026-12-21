@@ -80,6 +80,8 @@ export interface AppInfo {
   kept_backups: boolean;
   /** Removed, but its data, passwords and backup jobs are kept for a reinstall. */
   kept_data: boolean;
+  /** Kept, but some of its storage folders are missing now. */
+  kept_data_missing: boolean;
   has_storage: boolean;
   backup_supported: boolean;
   containers: ContainerStatus[];

@@ -146,13 +146,14 @@ export function Backups({}: Props) {
       try {
         const p = await api.restoreProgress(rp.restore_id);
         setRestoreProgressMap((prev) => ({ ...prev, [rp.snapshot_id]: p }));
+        if (p.status !== "running") setRestoring((cur) => (cur === rp.snapshot_id ? null : cur));
       } catch {
         setRestoreProgressMap((prev) => {
           const next = { ...prev };
           delete next[rp.snapshot_id];
           return next;
         });
-        setRestoring(null);
+        setRestoring((cur) => (cur === rp.snapshot_id ? null : cur));
       }
     }
   };
