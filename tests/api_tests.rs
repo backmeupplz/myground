@@ -3,10 +3,15 @@ use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use tower::ServiceExt;
 
+mod testdir;
+
+fn data_dir() -> std::path::PathBuf {
+    tempfile::tempdir_in(testdir::dir()).unwrap().keep()
+}
+
 /// Create a router with NO auth configured (for testing setup flow + public endpoints).
 fn app() -> axum::Router {
-    let dir = tempfile::tempdir().unwrap();
-    let state = myground::AppState::with_docker(None, dir.keep());
+    let state = myground::AppState::with_docker(None, data_dir());
     myground::build_router(state)
 }
 
@@ -20,8 +25,7 @@ fn secret_hash() -> String {
 }
 
 fn app_authed() -> (axum::Router, String) {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.keep();
+    let data_dir = data_dir();
     let state = myground::AppState::with_docker(None, data_dir.clone());
 
     // Pre-configure auth in the data dir
@@ -543,8 +547,7 @@ async fn backup_config_get_returns_default() {
 
 #[tokio::test]
 async fn backup_config_update_persists() {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.keep();
+    let data_dir = data_dir();
     let state = myground::AppState::with_docker(None, data_dir.clone());
 
     // Set up auth
@@ -751,8 +754,7 @@ async fn purge_forgets_a_removed_app() {
 
 #[tokio::test]
 async fn purge_waits_for_a_running_backup() {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.keep();
+    let data_dir = data_dir();
     let state = myground::AppState::with_docker(None, data_dir.clone());
     myground::config::save_auth_config(
         &data_dir,
@@ -998,8 +1000,7 @@ async fn global_config_get_returns_version() {
 
 #[tokio::test]
 async fn global_config_update_persists() {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.keep();
+    let data_dir = data_dir();
     let state = myground::AppState::with_docker(None, data_dir.clone());
 
     let hash = secret_hash();
@@ -1113,8 +1114,7 @@ async fn auth_status_returns_setup_required() {
 
 #[tokio::test]
 async fn auth_setup_creates_account() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = myground::AppState::with_docker(None, dir.keep());
+    let state = myground::AppState::with_docker(None, data_dir());
     let router = myground::build_router(state);
 
     let (status, json) = post_json(
@@ -1129,8 +1129,7 @@ async fn auth_setup_creates_account() {
 
 #[tokio::test]
 async fn auth_setup_rejects_short_password() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = myground::AppState::with_docker(None, dir.keep());
+    let state = myground::AppState::with_docker(None, data_dir());
     let router = myground::build_router(state);
 
     let (status, json) = post_json(
@@ -1145,8 +1144,7 @@ async fn auth_setup_rejects_short_password() {
 
 #[tokio::test]
 async fn auth_setup_rejects_duplicate() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = myground::AppState::with_docker(None, dir.keep());
+    let state = myground::AppState::with_docker(None, data_dir());
     let router = myground::build_router(state);
 
     let _ = post_json(
@@ -1173,8 +1171,7 @@ async fn auth_setup_rejects_duplicate() {
 
 #[tokio::test]
 async fn auth_login_with_valid_credentials() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = myground::AppState::with_docker(None, dir.keep());
+    let state = myground::AppState::with_docker(None, data_dir());
     let router = myground::build_router(state);
 
     // Setup first
@@ -1395,8 +1392,7 @@ async fn update_config_get_returns_defaults() {
 
 #[tokio::test]
 async fn update_config_update_persists() {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.keep();
+    let data_dir = data_dir();
     let state = myground::AppState::with_docker(None, data_dir.clone());
 
     let hash = secret_hash();
@@ -1503,8 +1499,7 @@ async fn get_bearer(app: axum::Router, path: &str, key: &str) -> (StatusCode, se
 
 #[tokio::test]
 async fn api_key_create_list_revoke() {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.keep();
+    let data_dir = data_dir();
     let state = myground::AppState::with_docker(None, data_dir.clone());
 
     let hash = secret_hash();
@@ -1684,8 +1679,7 @@ async fn openapi_includes_aws_setup_schemas() {
 
 /// Create an authed router with a known data_dir, returning (router, cookie, data_dir).
 fn app_authed_with_dir() -> (axum::Router, String, std::path::PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let data_dir = dir.keep();
+    let data_dir = data_dir();
     let state = myground::AppState::with_docker(None, data_dir.clone());
 
     let hash = secret_hash();
