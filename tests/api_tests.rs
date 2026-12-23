@@ -1090,8 +1090,9 @@ async fn verify_uses_the_stored_secret_for_a_redacted_one() {
 #[tokio::test]
 async fn verify_tests_the_folder_of_a_local_destination() {
     let (app, cookie, data_dir) = app_authed_with_dir();
+    // Its password opens nothing: only the apps' own folders in it hold repositories.
     let verify = async |repo: std::path::PathBuf| {
-        let body = serde_json::json!({ "repository": repo }).to_string();
+        let body = serde_json::json!({ "repository": repo, "password": "pw" }).to_string();
         let (_, json) = post_json_auth(app.clone(), "/api/backup/verify", &body, &cookie).await;
         json
     };
@@ -1116,6 +1117,77 @@ async fn verify_tests_the_folder_of_a_local_destination() {
             .starts_with("Folder not found")
     );
     assert!(!missing.exists());
+}
+
+#[tokio::test]
+async fn verify_tests_the_repository_of_a_backup_job() {
+    let (app, cookie, data_dir) = app_authed_with_dir();
+    let verify = async |app_id: &str, repo: &std::path::Path| {
+        let body = serde_json::json!({
+            "app_id": app_id, "destination_type": "local", "repository": repo, "password": "pw",
+        });
+        let path = "/api/backup/verify";
+        post_json_auth(app.clone(), path, &body.to_string(), &cookie).await
+    };
+
+    // The folder is there, the app's own one in it isn't until the first backup.
+    let repo = data_dir.join("backups");
+    std::fs::create_dir(&repo).unwrap();
+    let (_, json) = verify("memos", &repo).await;
+    assert_eq!(json["ok"], true, "{json}");
+    let message = json["message"].as_str().unwrap();
+    assert!(message.ends_with("no backups there yet."), "{message}");
+    assert_eq!(std::fs::read_dir(&repo).unwrap().count(), 0);
+
+    let missing = data_dir.join("missing");
+    let (_, json) = verify("memos", &missing).await;
+    let error = format!("Folder not found: {}", missing.display());
+    assert_eq!(json["error"], error);
+    assert!(!missing.exists());
+
+    let (status, _) = verify("../memos", &repo).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn verify_gives_a_backup_job_what_the_backup_would() {
+    let (app, cookie, data_dir) = app_authed_with_dir();
+    let verify = async |job: serde_json::Value| {
+        post_json_auth(app.clone(), "/api/backup/verify", &job.to_string(), &cookie)
+            .await
+            .1
+    };
+
+    // A new job brings a password along; one that exists has the app's.
+    let mut job =
+        serde_json::json!({"app_id": "memos", "destination_type": "local", "repository": data_dir});
+    assert_eq!(verify(job.clone()).await["ok"], true);
+    job["id"] = "j".into();
+    let json = verify(job.clone()).await;
+    assert!(
+        json["error"].as_str().unwrap().contains("password"),
+        "{json}"
+    );
+    let state = myground::config::InstalledAppState {
+        installed: true,
+        backup_password: Some("pw".into()),
+        ..Default::default()
+    };
+    myground::config::save_app_state(&data_dir, "memos", &state).unwrap();
+    assert_eq!(verify(job).await["ok"], true);
+
+    // The default destination's repository and keys: refused only once all of them are there.
+    let mut cfg = myground::config::load_global_config(&data_dir).unwrap();
+    cfg.default_remote_destination = Some(myground::config::BackupConfig {
+        repository: Some("s3:http://localhost/b".into()),
+        s3_access_key: Some("AK".into()),
+        s3_secret_key: Some("SK".into()),
+        ..Default::default()
+    });
+    myground::config::save_global_config(&data_dir, &cfg).unwrap();
+    let json = verify(serde_json::json!({"app_id": "memos", "destination_type": "remote"})).await;
+    let error = json["error"].as_str().unwrap();
+    assert!(error.starts_with("Backups run in a container"), "{error}");
 }
 
 // ── App rename ──────────────────────────────────────────────────────

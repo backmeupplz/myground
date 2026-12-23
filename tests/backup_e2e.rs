@@ -334,7 +334,32 @@ async fn verify_repo_wrong_password() {
 
     let result = backup::verify_repo(&bad_config).await;
     assert!(!result.ok, "verify_repo should fail with wrong password");
-    assert!(result.error.is_some());
+    assert_eq!(result.error.as_deref(), Some("Incorrect encryption key"));
+}
+
+#[tokio::test]
+#[ignore]
+async fn verify_opens_the_repository_the_job_uses() {
+    let tmp = safe_tempdir();
+    let job = BackupJob {
+        destination_type: "local".into(),
+        repository: Some(tmp.path().to_string_lossy().into()),
+        password: Some("job-password".into()),
+        ..Default::default()
+    };
+    let config = backup::resolve_job_destination(&job, "memos", &GlobalConfig::default(), None);
+
+    // A folder without a repository in it: not an error, and nothing gets created.
+    let repo_dir = tmp.path().join("memos");
+    std::fs::create_dir(&repo_dir).unwrap();
+    let result = backup::verify_repo(&config).await;
+    assert!(result.ok, "{:?}", result.error);
+    assert!(result.message.unwrap().ends_with("no backups there yet."));
+    assert_eq!(std::fs::read_dir(&repo_dir).unwrap().count(), 0);
+
+    backup::init_repo(&config).await.unwrap();
+    let result = backup::verify_repo(&config).await;
+    assert_eq!(result.snapshot_count, Some(0), "{:?}", result.error);
 }
 
 #[tokio::test]

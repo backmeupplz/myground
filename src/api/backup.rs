@@ -568,6 +568,22 @@ pub struct CreateJobRequest {
     pub schedule: Option<String>,
 }
 
+impl CreateJobRequest {
+    fn into_job(self) -> BackupJob {
+        BackupJob {
+            id: config::generate_key_id(),
+            destination_type: self.destination_type,
+            repository: self.repository,
+            password: self.password,
+            s3_access_key: self.s3_access_key,
+            s3_secret_key: self.s3_secret_key,
+            deep_archive: self.deep_archive,
+            schedule: self.schedule,
+            ..Default::default()
+        }
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/backup/jobs",
@@ -605,20 +621,11 @@ pub async fn backup_jobs_create(
         svc_state.backup_password = Some(config::generate_backup_password(32));
     }
 
-    let job = BackupJob {
-        id: config::generate_key_id(),
-        destination_type: body.destination_type,
-        repository: body.repository,
-        password: body.password,
-        s3_access_key: body.s3_access_key,
-        s3_secret_key: body.s3_secret_key,
-        deep_archive: body.deep_archive,
-        schedule: body.schedule,
-        ..Default::default()
-    };
+    let app_id = body.app_id.clone();
+    let job = body.into_job();
 
     svc_state.backup_jobs.push(job.clone());
-    if let Err(e) = config::save_app_state(&state.data_dir, &body.app_id, &svc_state) {
+    if let Err(e) = config::save_app_state(&state.data_dir, &app_id, &svc_state) {
         return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
@@ -626,12 +633,12 @@ pub async fn backup_jobs_create(
     let global_config = config::load_global_config(&state.data_dir).unwrap_or_default();
     let cfg = backup::resolve_job_destination(
         &job,
-        &body.app_id,
+        &app_id,
         &global_config,
         svc_state.backup_password.as_deref(),
     );
     if let Err(e) = backup::init_repo(&cfg).await {
-        tracing::warn!("Best-effort repo init failed for {}: {e}", body.app_id);
+        tracing::warn!("Best-effort repo init failed for {}: {e}", app_id);
     }
 
     Json(job).into_response()
@@ -914,21 +921,42 @@ pub async fn restore_list(State(state): State<AppState>) -> impl IntoResponse {
 
 // ── Verify ──────────────────────────────────────────────────────────────────
 
+/// What to test: the repository a backup job uses, or a default destination.
+#[derive(Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum VerifyRequest {
+    Job(VerifyJobRequest),
+    Destination(BackupConfig),
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct VerifyJobRequest {
+    /// The ID of the job when it exists already.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub job: CreateJobRequest,
+}
+
 #[utoipa::path(
     post,
     path = "/backup/verify",
-    request_body = BackupConfig,
+    request_body = VerifyRequest,
     responses(
         (status = 200, description = "Verification result", body = VerifyResult)
     )
 )]
 pub async fn backup_verify(
     State(state): State<AppState>,
-    Json(body): Json<BackupConfig>,
+    Json(body): Json<VerifyRequest>,
 ) -> impl IntoResponse {
     let global = match config::load_global_config(&state.data_dir) {
         Ok(c) => c,
         Err(e) => return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let body = match body {
+        VerifyRequest::Job(job) => return verify_job(&state, job, &global).await,
+        VerifyRequest::Destination(dest) => dest,
     };
     // Settings sends the default destination it read, with the secrets redacted.
     let s3 = body
@@ -942,5 +970,26 @@ pub async fn backup_verify(
     };
     let mut dest = Some(body);
     restore_redacted(&mut dest, stored);
-    Json(backup::verify_repo(&dest.unwrap_or_default()).await).into_response()
+    Json(backup::verify_destination(&dest.unwrap_or_default()).await).into_response()
+}
+
+async fn verify_job(
+    state: &AppState,
+    VerifyJobRequest { id, job }: VerifyJobRequest,
+    global: &config::GlobalConfig,
+) -> axum::response::Response {
+    let app_id = job.app_id.clone();
+    let app = config::validate_app_id(&app_id)
+        .and_then(|()| config::load_app_state(&state.data_dir, &app_id));
+    let mut app = match app {
+        Ok(app) => app,
+        Err(e) => return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    // Creating the job gives the app a password. Until then, test with one that opens nothing.
+    if id.is_none() && app.backup_password.is_none() {
+        app.backup_password = Some(config::generate_backup_password(32));
+    }
+    let password = app.backup_password.as_deref();
+    let dest = backup::resolve_job_destination(&job.into_job(), &app_id, global, password);
+    Json(backup::verify_repo(&dest).await).into_response()
 }

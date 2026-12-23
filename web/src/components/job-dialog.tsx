@@ -47,7 +47,7 @@ export function JobDialog({ apps, editJob, onClose, onSaved, fixedAppId, default
   }, []);
 
   // A result only holds for the values it tested.
-  useEffect(() => setVerifyResult(null), [destType, repository, password, s3AccessKey, s3SecretKey]);
+  useEffect(() => setVerifyResult(null), [appId, destType, repository, password, s3AccessKey, s3SecretKey]);
 
   const showCustomCron = isCustomCron(schedule);
 
@@ -75,14 +75,17 @@ export function JobDialog({ apps, editJob, onClose, onSaved, fixedAppId, default
     setVerifying(true);
     setVerifyResult(null);
     try {
-      // The keys the job will use: saving keeps its own when a field is emptied, then come the default's.
-      const config: BackupConfig = {
+      // Saving keeps the job's own keys when a field is emptied. The server fills in what the job
+      // doesn't have, as it does for a backup.
+      const result = await api.verifyBackup({
+        id: editJob?.id,
+        app_id: appId,
+        destination_type: destType,
         repository: repository || undefined,
         password: password || undefined,
-        s3_access_key: s3AccessKey || editJob?.s3_access_key || defaultDest?.s3_access_key,
-        s3_secret_key: s3SecretKey || editJob?.s3_secret_key || defaultDest?.s3_secret_key,
-      };
-      const result = await api.verifyBackup(config);
+        s3_access_key: s3AccessKey || editJob?.s3_access_key,
+        s3_secret_key: s3SecretKey || editJob?.s3_secret_key,
+      });
       setVerifyResult(result);
     } catch (e) {
       setVerifyResult({ ok: false, error: e instanceof Error ? e.message : "Verification failed" });

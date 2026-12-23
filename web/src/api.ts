@@ -238,6 +238,16 @@ export interface BackupJob {
   last_skipped_at?: string;
 }
 
+export interface NewBackupJob {
+  app_id: string;
+  destination_type: string;
+  repository?: string;
+  password?: string;
+  s3_access_key?: string;
+  s3_secret_key?: string;
+  schedule?: string;
+}
+
 export interface BackupJobWithApp extends BackupJob {
   app_id: string;
 }
@@ -259,7 +269,7 @@ export interface BackupJobProgress {
 export interface VerifyResult {
   ok: boolean;
   snapshot_count?: number;
-  /** What was tested when there is no restic password to count snapshots with. */
+  /** What was tested when there are no snapshots to count. */
   message?: string;
   error?: string;
 }
@@ -883,15 +893,7 @@ export const api = {
   // Backup Jobs
   backupJobs: () => request<BackupJobWithApp[]>("/api/backup/jobs"),
 
-  createBackupJob: (body: {
-    app_id: string;
-    destination_type: string;
-    repository?: string;
-    password?: string;
-    s3_access_key?: string;
-    s3_secret_key?: string;
-    schedule?: string;
-  }) =>
+  createBackupJob: (body: NewBackupJob) =>
     request<BackupJob>("/api/backup/jobs", {
       method: "POST",
       ...jsonBody(body),
@@ -941,7 +943,8 @@ export const api = {
       method: "DELETE",
     }),
 
-  verifyBackup: (config: BackupConfig) =>
+  /** A job tests the repository it backs up to, a config tests that the destination can be reached. */
+  verifyBackup: (config: (NewBackupJob & { id?: string }) | BackupConfig) =>
     request<VerifyResult>("/api/backup/verify", {
       method: "POST",
       ...jsonBody(config),

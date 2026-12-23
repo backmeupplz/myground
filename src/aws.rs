@@ -501,7 +501,7 @@ mod tests {
     async fn destination_without_password_tests_the_bucket() {
         let s3 = fake_s3().await;
         let verify = async |repo: String, access: &str, secret: Option<&str>| {
-            crate::backup::verify_repo(&BackupConfig {
+            crate::backup::verify_destination(&BackupConfig {
                 repository: Some(repo),
                 s3_access_key: Some(access.into()),
                 s3_secret_key: secret.map(Into::into),
@@ -526,5 +526,21 @@ mod tests {
             let error = failed.error.unwrap();
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    /// Needs Docker, and takes a minute. In restic's container 0.0.0.0 is the container itself, so it keeps retrying.
+    #[tokio::test]
+    #[ignore]
+    async fn verify_gives_up_on_a_restic_that_keeps_retrying() {
+        let result = crate::backup::verify_repo(&BackupConfig {
+            repository: Some(format!("{}/b/backups", fake_s3().await)),
+            password: Some("pw".into()),
+            s3_access_key: Some("AK".into()),
+            s3_secret_key: Some("SK".into()),
+            ..Default::default()
+        })
+        .await;
+        let error = result.error.unwrap();
+        assert!(error.ends_with("within a minute"), "{error}");
     }
 }

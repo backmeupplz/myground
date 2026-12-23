@@ -821,7 +821,7 @@ pub struct VerifyResult {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_count: Option<usize>,
-    /// What was tested when there is no restic password to count snapshots with.
+    /// What was tested when there are no snapshots to count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -856,56 +856,103 @@ fn check_folder(path: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Test a backup destination. With a restic password it opens the repository. Without one (default
-/// destinations: each app has its own password) it tests that the bucket or folder can be reached.
-pub async fn verify_repo(config: &BackupConfig) -> VerifyResult {
+const BUCKET_REACHED: &str = "Bucket reached with these keys, but writing to it wasn't tested";
+const FOLDER_WRITABLE: &str = "Folder found and writable";
+const NO_BACKUPS: &str = "This app has no backups there yet.";
+
+/// The result for a bucket or folder that was found, but has no snapshots to count.
+fn reached(place: &str, note: &str) -> VerifyResult {
+    VerifyResult {
+        ok: true,
+        snapshot_count: None,
+        message: Some(format!("{place}. {note}")),
+        error: None,
+    }
+}
+
+/// Test a default destination: that the bucket or folder can be reached. There is no repository to
+/// open in it, even when it has a restic password: each app's is in its own folder below.
+pub async fn verify_destination(config: &BackupConfig) -> VerifyResult {
     let Some(repo) = config.repository.as_deref() else {
         return verify_failed("No repository configured");
     };
     let repo = config::expand_tilde(repo);
     let s3 = repo.starts_with("s3:");
-    let config = &BackupConfig {
-        repository: Some(repo.clone()),
-        ..config.clone()
-    };
     let reachable = if s3 {
+        crate::aws::check_bucket(config)
+            .await
+            .map(|()| BUCKET_REACHED)
+    } else {
+        config::validate_storage_path(&repo)
+            .and_then(|()| check_folder(&repo))
+            .map(|()| FOLDER_WRITABLE)
+    };
+    match reachable {
+        Ok(place) => reached(
+            place,
+            "Snapshots weren't checked: each app's backups have their own password.",
+        ),
+        Err(e) => verify_failed(e),
+    }
+}
+
+/// Test a backup job by opening its repository, as `resolve_job_destination` gives it.
+pub async fn verify_repo(config: &BackupConfig) -> VerifyResult {
+    if let Err(e) = require_config(config) {
+        return verify_failed(e);
+    }
+    let repo = config.repository.as_deref().unwrap_or_default();
+    let s3 = repo.starts_with("s3:");
+    let reachable = if s3 {
+        // Restic retries wrong keys for 15 minutes, so ask the bucket first.
         crate::aws::check_bucket(config).await
     } else {
         // Local repos are mounted as Docker volumes — validate against sensitive paths.
-        config::validate_storage_path(&repo)
+        config::validate_storage_path(repo)
     };
     if let Err(e) = reachable {
         return verify_failed(e);
     }
-    if config.password.is_none() {
-        if !s3 && let Err(e) = check_folder(&repo) {
-            return verify_failed(e);
-        }
-        let place = if s3 {
-            "Bucket reached with these keys, but writing to it wasn't tested"
-        } else {
-            "Folder found and writable"
-        };
-        return VerifyResult {
-            ok: true,
-            snapshot_count: None,
-            message: Some(format!(
-                "{place}. Snapshots weren't checked: each app's backups have their own password."
-            )),
-            error: None,
+    // Docker creates a missing folder it is told to mount, owned by root. The first backup creates
+    // this one, so test the folder it goes in.
+    let path = Path::new(repo);
+    if !s3 && !path.exists() {
+        let parent = path.parent().unwrap_or(path).to_string_lossy();
+        return match check_folder(&parent) {
+            Ok(()) => reached(FOLDER_WRITABLE, NO_BACKUPS),
+            Err(e) => verify_failed(e),
         };
     }
 
-    let (args, env_file) = match prepare_restic_cmd(&["snapshots", "--json"], config, &[]) {
+    let (mut args, env_file) = match prepare_restic_cmd(&["snapshots", "--json"], config, &[]) {
         Ok(v) => v,
         Err(e) => return verify_failed(e),
     };
+    // Restic retries errors it doesn't know for 15 minutes too. Stopping `docker run` wouldn't stop
+    // the container, so it gets a name to remove it by.
+    let name = format!("myground-verify-{}", config::generate_key_id());
+    args.insert(2, format!("--name={name}"));
     let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let result = run_docker_raw(&str_args).await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_docker_raw(&str_args),
+    )
+    .await;
     let _ = std::fs::remove_file(&env_file);
-
     match result {
-        Ok((stdout, _, true)) => VerifyResult {
+        Ok(Ok(output)) => read_snapshots(s3, output),
+        Ok(Err(e)) => verify_failed(e),
+        Err(_) => {
+            let _ = run_docker_raw(&["rm", "-f", &name]).await;
+            verify_failed("Couldn't open the repository within a minute")
+        }
+    }
+}
+
+/// What the (stdout, stderr, success) of `restic snapshots --json` says about the repository.
+fn read_snapshots(s3: bool, output: (String, String, bool)) -> VerifyResult {
+    match output {
+        (stdout, _, true) => VerifyResult {
             ok: true,
             snapshot_count: Some(
                 serde_json::from_str::<Vec<serde_json::Value>>(&stdout)
@@ -915,19 +962,22 @@ pub async fn verify_repo(config: &BackupConfig) -> VerifyResult {
             message: None,
             error: None,
         },
-        Ok((_, stderr, false)) => {
-            if stderr.contains("wrong password") || stderr.contains("incorrect password") {
+        (_, stderr, false) => {
+            // With --json, restic's own errors are JSON lines; Docker's are plain text.
+            let error = stderr
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .find_map(|v| Some(v.get("message")?.as_str()?.to_string()))
+                .unwrap_or(stderr);
+            if error.contains("wrong password") || error.contains("incorrect password") {
                 verify_failed("Incorrect encryption key")
-            } else if stderr.contains("not found")
-                || stderr.contains("does not exist")
-                || stderr.contains("Is there a repository")
-            {
-                verify_failed("Repository not found. Would you like to initialize it?")
+            } else if error.starts_with("Fatal: repository does not exist") {
+                let folder = "Folder found, but writing to it wasn't tested";
+                reached(if s3 { BUCKET_REACHED } else { folder }, NO_BACKUPS)
             } else {
-                verify_failed(stderr.trim())
+                verify_failed(error.trim())
             }
         }
-        Err(e) => verify_failed(e),
     }
 }
 
@@ -1568,6 +1618,40 @@ mod tests {
             ..Default::default()
         };
         assert!(require_config(&config).is_ok());
+    }
+
+    #[test]
+    fn read_snapshots_tells_errors_apart() {
+        let failed = |stderr: &str| read_snapshots(true, (String::new(), stderr.into(), false));
+        let json = |message| serde_json::json!({"message_type": "exit_error", "message": message});
+
+        let none = failed(
+            &json("Fatal: repository does not exist: unable to open config file: Stat: The specified key does not exist.").to_string(),
+        );
+        assert!(none.ok);
+        assert!(none.message.unwrap().ends_with(NO_BACKUPS));
+
+        let docker = "docker: pull access denied for restic/restic, repository does not exist or may require 'docker login'";
+        let denied = "Fatal: unable to open config file: Stat: Access Denied.";
+        for (stderr, expected) in [
+            (
+                json("Fatal: wrong password or no key found").to_string(),
+                "Incorrect encryption key",
+            ),
+            (
+                format!(
+                    "Stat(<config/>) failed: Stat: Access Denied.\n{}\n",
+                    json(denied)
+                ),
+                denied,
+            ),
+            (docker.to_string(), docker),
+        ] {
+            assert_eq!(failed(&stderr).error.as_deref(), Some(expected));
+        }
+
+        let two = read_snapshots(true, ("[{}, {}]".into(), String::new(), true));
+        assert_eq!(two.snapshot_count, Some(2));
     }
 
     // ── resolve_job_destination tests ──────────────────────────────────
