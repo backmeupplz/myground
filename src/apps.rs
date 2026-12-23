@@ -1223,28 +1223,31 @@ pub async fn remove_app(base: &Path, app_id: &str) -> Result<(), AppError> {
     keep_removed_app(base, app_id, state)
 }
 
-/// Delete a removed app's files but keep its data (`volumes/`) and its state,
-/// marked not installed: the backup jobs and restic password keep its snapshots
-/// readable, and its install env (database passwords baked into the kept data)
-/// is what a reinstall reuses.
+/// What MyGround writes into an app's folder besides `state.toml`.
+const GENERATED_FILES: [&str; 5] = [
+    "docker-compose.yml",
+    ".env",
+    "ts-sidecar.env",
+    "ts-serve.json",
+    "vpn-sidecar.env",
+];
+
+/// Delete the files MyGround generated for a removed app and mark its state not
+/// installed. Anything else in its folder may be user data (with the setup
+/// wizard's default storage, volumes sit right next to the compose file), so it
+/// stays. So does the state: the backup jobs and restic password keep its
+/// snapshots readable, and its install env (database passwords baked into the
+/// kept data) is what a reinstall reuses.
 fn keep_removed_app(
     base: &Path,
     app_id: &str,
     mut state: InstalledAppState,
 ) -> Result<(), AppError> {
     let svc_dir = config::app_dir(base, app_id);
-    for entry in std::fs::read_dir(&svc_dir).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        if name == "state.toml" || name == "volumes" {
-            continue;
-        }
-        let path = entry.path();
-        // Best-effort: a container may have left root-owned files behind.
-        let _ = if path.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
+    for name in GENERATED_FILES {
+        let path = svc_dir.join(name);
+        // Best-effort. Docker makes an empty folder for a missing file it mounts.
+        let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
     }
     state.installed = false;
     state.port = None;
@@ -1981,6 +1984,44 @@ mod tests {
             env.contains(r#"GROCERIES_ADMIN_PASSWORD="p\"a\\ss'w #d\$""#),
             "{env}"
         );
+    }
+
+    /// The setup wizard installs into `<data dir>/apps/<id>` by default.
+    #[test]
+    fn remove_keeps_data_stored_inside_the_app_folder() {
+        let registry = crate::registry::load_registry();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let svc_dir = config::app_dir(base, "immich");
+        // tempdirs are under a path `validate_storage_path` refuses on Linux,
+        // so the wizard's path is set on the global config instead.
+        config::save_global_config(
+            base,
+            &config::GlobalConfig {
+                default_storage_path: Some(base.join("apps").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let vars = HashMap::from([("IMMICH_DB_PASSWORD".to_string(), "pw".to_string())]);
+        install_app_setup(base, &registry, "immich", None, Some(&vars), None, None).unwrap();
+        let st = config::load_app_state(base, "immich").unwrap();
+        let library = std::path::PathBuf::from(&st.storage_paths["library"]);
+        assert_eq!(library, svc_dir.join("library"));
+        std::fs::write(library.join("photo.jpg"), "jpg").unwrap();
+        // Where the data was before its storage folder was changed.
+        let old = svc_dir.join("old-library");
+        std::fs::create_dir(&old).unwrap();
+        for name in GENERATED_FILES {
+            std::fs::write(svc_dir.join(name), "x").unwrap();
+        }
+
+        keep_removed_app(base, "immich", st).unwrap();
+        assert!(library.join("photo.jpg").exists(), "data stays");
+        assert!(old.exists(), "data in a former storage folder stays");
+        for name in GENERATED_FILES {
+            assert!(!svc_dir.join(name).exists(), "{name}");
+        }
     }
 
     #[test]

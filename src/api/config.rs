@@ -2,7 +2,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::response::IntoResponse;
 
-use crate::config::{self, GlobalConfig};
+use crate::config::{self, BackupConfig, GlobalConfig};
 use crate::state::AppState;
 
 use super::response::{ActionResponse, action_err, action_ok};
@@ -47,6 +47,18 @@ pub async fn global_config_get(State(state): State<AppState>) -> impl IntoRespon
     }
 }
 
+/// Put the stored secrets back where `new` holds the "***" that GET shows for them.
+fn restore_redacted(new: &mut Option<BackupConfig>, stored: &Option<BackupConfig>) {
+    let Some(new) = new else { return };
+    let stored = stored.clone().unwrap_or_default();
+    if new.password.as_deref() == Some("***") {
+        new.password = stored.password;
+    }
+    if new.s3_secret_key.as_deref() == Some("***") {
+        new.s3_secret_key = stored.s3_secret_key;
+    }
+}
+
 #[utoipa::path(
     put,
     path = "/config",
@@ -58,7 +70,7 @@ pub async fn global_config_get(State(state): State<AppState>) -> impl IntoRespon
 )]
 pub async fn global_config_update(
     State(state): State<AppState>,
-    Json(body): Json<GlobalConfig>,
+    Json(mut body): Json<GlobalConfig>,
 ) -> impl IntoResponse {
     let repos = [
         &body.default_local_destination,
@@ -87,6 +99,16 @@ pub async fn global_config_update(
             return action_err(axum::http::StatusCode::BAD_REQUEST, e.to_string()).into_response();
         }
     };
+
+    // The UI sends back the whole config it read, with the secrets redacted.
+    restore_redacted(
+        &mut body.default_local_destination,
+        &existing.default_local_destination,
+    );
+    restore_redacted(
+        &mut body.default_remote_destination,
+        &existing.default_remote_destination,
+    );
 
     let safe_config = GlobalConfig {
         version: body.version,

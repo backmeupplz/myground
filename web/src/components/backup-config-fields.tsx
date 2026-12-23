@@ -111,7 +111,7 @@ export function BackupConfigFields({ config, onChange }: Props) {
               </label>
               <div class="flex gap-2 items-center">
                 <span class="flex-1 bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm text-gray-200 font-mono truncate min-w-0">
-                  {entry.repository || "/mnt/backups"}
+                  {entry.repository || "Default backup folder"}
                 </span>
                 <button
                   type="button"

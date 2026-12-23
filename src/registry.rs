@@ -599,6 +599,18 @@ mod tests {
         assert!(kaneo.compose_template.contains("${APP_PUBLIC_URL}"));
     }
 
+    /// A backup of an app without storage volumes takes no snapshot and still
+    /// reports success.
+    #[test]
+    fn apps_without_storage_are_not_backup_supported() {
+        for (id, def) in load_registry() {
+            assert!(
+                !def.storage.is_empty() || !def.metadata.backup_supported,
+                "{id} has no storage volumes: set backup_supported = false"
+            );
+        }
+    }
+
     #[test]
     fn masterselects_has_correct_metadata_and_compose() {
         let registry = load_registry();

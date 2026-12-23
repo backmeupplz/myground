@@ -14,6 +14,7 @@ import { VariableField } from "../components/variable-field";
 import { Field } from "../components/field";
 import { AwsSetupForm } from "../components/aws-setup-form";
 import { FeedbackLink } from "../components/feedback-link";
+import { scheduleLabel } from "../utils/backup";
 
 interface Props {
   onComplete: () => void;
@@ -107,7 +108,11 @@ export function Setup({ onComplete }: Props) {
   const [configuredPrivateNetwork, setConfiguredPrivateNetwork] = useState(false);
   const [configuredVpn, setConfiguredVpn] = useState(false);
   const [configuredCloudflare, setConfiguredCloudflare] = useState(false);
-  const [configuredBackup, setConfiguredBackup] = useState(false);
+  // The destinations that were saved: the form can differ after Back and Skip.
+  const [savedBackup, setSavedBackup] = useState<{ local?: string; remote: boolean } | null>(null);
+  // Removed apps whose backup jobs come back when they are installed again.
+  const [keptJobs, setKeptJobs] = useState<Set<string>>(new Set());
+  const [backupFailed, setBackupFailed] = useState<string[]>([]);
   const [installedApps, setInstalledApps] = useState<string[]>([]);
   const [deploying, setDeploying] = useState(false);
   const [deployQueue, setDeployQueue] = useState<string[]>([]);
@@ -145,8 +150,9 @@ export function Setup({ onComplete }: Props) {
       const config = await api.globalConfig();
       setStoragePath(config.default_storage_path ?? "");
       // Pre-fetch available apps for step 5
-      const allApps = await api.availableApps();
+      const [allApps, apps] = await Promise.all([api.availableApps(), api.apps()]);
       setAvailableApps(allApps);
+      setKeptJobs(new Set(apps.filter((a) => a.kept_backups).map((a) => a.id)));
       goTo(3);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Setup failed");
@@ -164,6 +170,7 @@ export function Setup({ onComplete }: Props) {
       const config = await api.globalConfig();
       const updated: GlobalConfig = { ...config, default_storage_path: path };
       await api.saveGlobalConfig(updated);
+      setStoragePath(path);
       setConfiguredStorage(path);
       goTo(4);
     } catch (err: unknown) {
@@ -314,19 +321,22 @@ export function Setup({ onComplete }: Props) {
       const config = await api.globalConfig();
       let default_local_destination = config.default_local_destination;
       let default_remote_destination = config.default_remote_destination;
-      if (backupLocalEnabled && backupLocalPath) {
+      if (backupLocalEnabled) {
         default_local_destination = { ...default_local_destination, repository: backupLocalPath };
       }
-      if (backupRemoteEnabled && backupRemoteRepo) {
+      if (backupRemoteEnabled) {
         default_remote_destination = {
           ...default_remote_destination,
-          repository: backupRemoteRepo,
+          repository: backupRemoteRepo.trim(),
           ...(backupS3Key ? { s3_access_key: backupS3Key } : {}),
           ...(backupS3Secret ? { s3_secret_key: backupS3Secret } : {}),
         };
       }
       await api.saveGlobalConfig({ ...config, default_local_destination, default_remote_destination });
-      setConfiguredBackup(true);
+      setSavedBackup({
+        local: backupLocalEnabled ? backupLocalPath : undefined,
+        remote: backupRemoteEnabled,
+      });
       goTo(8 as Step);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to save backup config");
@@ -334,6 +344,12 @@ export function Setup({ onComplete }: Props) {
       setLoading(false);
     }
   };
+
+  // A ticked destination without a folder or bucket would save nothing.
+  const backupValid =
+    (backupLocalEnabled || backupRemoteEnabled) &&
+    (!backupLocalEnabled || backupLocalPath !== "") &&
+    (!backupRemoteEnabled || backupRemoteRepo.trim() !== "");
 
   // ── Step 8: Install apps ────────────────────────────────────────────────
 
@@ -467,16 +483,21 @@ export function Setup({ onComplete }: Props) {
 
     // Phase 1: Install all apps sequentially
     const installed: string[] = [];
+    const instances: string[] = [];
     const failed: string[] = [];
+    const kept: string[] = [];
+    const noBackup: string[] = [];
     const appName = (id: string) => availableApps.find((s) => s.id === id)?.name ?? id;
     for (const id of ids) {
       const mainPath = allMainPaths[id];
       const hasAdvanced = showAdvancedStorage[id];
+      let instance: string;
       try {
-        await api.installApp(id, {
+        const result = await api.installApp(id, {
           variables: allVariables[id] ?? {},
           ...(mainPath && !hasAdvanced ? { storage_path: mainPath } : {}),
         });
+        instance = result.message.replace("App ", "").replace(" installed", "");
       } catch (e) {
         // Best-effort: continue with remaining apps. A refused install never
         // shows up in the apps list, so it must not be polled for.
@@ -487,26 +508,53 @@ export function Setup({ onComplete }: Props) {
         const storagePaths = allStoragePaths[id];
         if (storagePaths && Object.keys(storagePaths).length > 0) {
           await api
-            .updateStorage(id, storagePaths)
+            .updateStorage(instance, storagePaths)
             .catch((e) => console.warn(`Failed to set storage for ${id}:`, e));
         }
       }
+      const supported = availableApps.find((s) => s.id === id)?.backup_supported;
+      if (keptJobs.has(instance)) {
+        kept.push(id);
+      } else if (savedBackup && supported) {
+        try {
+          // Empty entries follow the default destinations saved in step 7.
+          await api.updateAppBackup(instance, {
+            enabled: true,
+            local: savedBackup.local ? [{}] : [],
+            remote: savedBackup.remote ? [{}] : [],
+            schedule: "daily",
+          });
+        } catch (e) {
+          console.warn(`Failed to set up backups for ${id}:`, e);
+          noBackup.push(id);
+        }
+      }
       installed.push(id);
+      instances.push(instance);
     }
-    setDeployQueue(installed);
+    setDeployQueue(instances);
+    setKeptJobs(new Set(kept));
+    setBackupFailed(noBackup);
     setSelectedApps(new Set(installed));
     setInstalledApps(installed.map(appName));
+    const errors: string[] = [];
     if (failed.length > 0) {
-      setError(`Couldn't install ${failed.join(", ")}. You can add them from the dashboard.`);
+      errors.push(`Couldn't install ${failed.join(", ")}. You can add them from the dashboard.`);
     }
+    if (noBackup.length > 0) {
+      errors.push(
+        `Couldn't set up backups for ${noBackup.map(appName).join(", ")}. You can add them on the Backups page.`,
+      );
+    }
+    setError(errors.join(" "));
 
     // Phase 2: Fire all deploys (backend semaphore limits concurrency)
-    for (const id of installed) {
+    for (const id of instances) {
       api.deployApp(id).catch((e) => console.warn(`Failed to deploy ${id}:`, e));
     }
 
     // Phase 3: Poll until all deploys finish
-    const pending = new Set(installed);
+    const pending = new Set(instances);
     while (pending.size > 0) {
       await new Promise((r) => setTimeout(r, 3000));
       try {
@@ -532,6 +580,15 @@ export function Setup({ onComplete }: Props) {
 
     setDeploying(false);
   };
+
+  // What the last page says about backups
+  const picked = availableApps.filter((s) => selectedApps.has(s.id));
+  const names = (apps: AvailableApp[]) => apps.map((s) => s.name).join(", ");
+  const backedUp = picked.filter(
+    (s) => s.backup_supported && !keptJobs.has(s.id) && !backupFailed.includes(s.id),
+  );
+  const keepsJobs = picked.filter((s) => s.backup_supported && keptJobs.has(s.id));
+  const cantBackUp = picked.filter((s) => !s.backup_supported);
 
   // ── Step indicator ──────────────────────────────────────────────────────
 
@@ -1163,7 +1220,7 @@ export function Setup({ onComplete }: Props) {
                     </label>
                     <div class="flex gap-2 items-center">
                       <span class="flex-1 bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm text-gray-200 font-mono truncate min-w-0">
-                        {backupLocalPath || "/mnt/backups"}
+                        {backupLocalPath || "No folder picked yet"}
                       </span>
                       <button
                         type="button"
@@ -1209,6 +1266,8 @@ export function Setup({ onComplete }: Props) {
                       setBackupRemoteRepo(result.repository);
                       setBackupS3Key(result.s3_access_key);
                       setBackupS3Secret(result.s3_secret_key);
+                      // The server saved it as the default already, so Skip keeps it.
+                      setSavedBackup((s) => ({ local: s?.local, remote: true }));
                     }}
                   />
                   <details class="group">
@@ -1258,12 +1317,18 @@ export function Setup({ onComplete }: Props) {
               <button
                 type="button"
                 class="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded"
-                onClick={() => goTo(8 as Step)}
+                onClick={() => {
+                  // Drop each saved destination that is unticked now.
+                  const local = backupLocalEnabled ? savedBackup?.local : undefined;
+                  const remote = backupRemoteEnabled && !!savedBackup?.remote;
+                  setSavedBackup(local || remote ? { local, remote } : null);
+                  goTo(8 as Step);
+                }}
               >
                 Skip
               </button>
               <button
-                disabled={loading || (!backupLocalEnabled && !backupRemoteEnabled)}
+                disabled={loading || !backupValid}
                 class="flex-1 py-2 bg-amber-600 hover:bg-amber-500 text-white font-medium rounded disabled:opacity-50"
                 onClick={handleBackupSave}
               >
@@ -1591,19 +1656,39 @@ export function Setup({ onComplete }: Props) {
                   {configuredCloudflare ? "enabled" : "not configured (you can enable it later)"}
                 </span>
               </div>
-              <div class="flex items-center gap-3 text-sm">
-                <span
-                  class={
-                    configuredBackup ? "text-green-400" : "text-gray-600"
-                  }
-                >
-                  {configuredBackup ? "\u2713" : "\u2013"}
+              <div class="flex items-start gap-3 text-sm">
+                <span class={savedBackup ? "text-green-400" : "text-gray-600"}>
+                  {savedBackup ? "\u2713" : "\u2013"}
                 </span>
-                <span class="text-gray-300">
-                  {configuredBackup
-                    ? `Backups: ${backupLocalEnabled ? `Local (${backupLocalPath || "/mnt/backups"})` : ""}${backupLocalEnabled && backupRemoteEnabled ? " + " : ""}${backupRemoteEnabled ? "S3" : ""}`
-                    : "Backups not configured (you can enable it later)"}
-                </span>
+                <div class="text-gray-300 space-y-1 min-w-0 break-words">
+                  <p>
+                    {savedBackup
+                      ? `Backups: ${[savedBackup.local && `Local (${savedBackup.local})`, savedBackup.remote && "S3"]
+                          .filter(Boolean)
+                          .join(" + ")}`
+                      : "Backups not configured (you can enable it later)"}
+                  </p>
+                  {savedBackup && backedUp.length > 0 && (
+                    <p class="text-gray-400">
+                      {scheduleLabel("daily")}: {names(backedUp)}
+                    </p>
+                  )}
+                  {keepsJobs.length > 0 && (
+                    <p class="text-gray-400">
+                      Backup jobs kept from before: {names(keepsJobs)}
+                    </p>
+                  )}
+                  {savedBackup && cantBackUp.length > 0 && (
+                    <p class="text-amber-400">
+                      Not backed up, because MyGround can't back up these apps: {names(cantBackUp)}
+                    </p>
+                  )}
+                  {savedBackup && picked.length === 0 && (
+                    <p class="text-gray-400">
+                      Nothing is backed up yet. Set up backups for each app when you install it.
+                    </p>
+                  )}
+                </div>
               </div>
               {installedApps.length > 0 && (
                 <div class="flex items-start gap-3 text-sm">

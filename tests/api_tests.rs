@@ -1035,6 +1035,30 @@ async fn global_config_update_persists() {
     assert_eq!(json["default_storage_path"], "/mnt/data");
 }
 
+#[tokio::test]
+async fn saving_the_config_it_read_keeps_backup_secrets() {
+    let (app, cookie, data_dir) = app_authed_with_dir();
+    let body = r#"{"version":"0.1.0","default_remote_destination":{"repository":"s3:s3.amazonaws.com/b","password":"pw","s3_access_key":"AK","s3_secret_key":"SK"}}"#;
+    let (status, _) = put_json_auth(app.clone(), "/api/config", body, &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, mut json) = get_auth(app.clone(), "/api/config", &cookie).await;
+    assert_eq!(json["default_remote_destination"]["s3_secret_key"], "***");
+    json["default_storage_path"] = "/mnt/data".into();
+    let (status, _) = put_json_auth(app.clone(), "/api/config", &json.to_string(), &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    let stored = || {
+        let cfg = myground::config::load_global_config(&data_dir).unwrap();
+        cfg.default_remote_destination.unwrap()
+    };
+    assert_eq!(stored().s3_secret_key.as_deref(), Some("SK"));
+    assert_eq!(stored().password.as_deref(), Some("pw"));
+
+    json["default_remote_destination"]["s3_secret_key"] = "NEW".into();
+    put_json_auth(app, "/api/config", &json.to_string(), &cookie).await;
+    assert_eq!(stored().s3_secret_key.as_deref(), Some("NEW"));
+}
+
 // ── App rename ──────────────────────────────────────────────────────
 
 #[tokio::test]

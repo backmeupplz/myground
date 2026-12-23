@@ -4,6 +4,7 @@ description = "Proxy server to bypass Cloudflare and DDoS-GUARD protection for P
 icon = "shield"
 website = "https://github.com/FlareSolverr/FlareSolverr"
 category = "downloads"
+backup_supported = false
 
 [health]
 container_port = 8191
