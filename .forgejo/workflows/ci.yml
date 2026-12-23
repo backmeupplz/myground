@@ -30,6 +30,11 @@ jobs:
           # One per runner instance (each runs one job at a time); wiped past 10 GB, since cargo never prunes it.
           d="$RUNNER_TOOL_CACHE/myground-target"
           [ ! -d "$d" ] || [ "$(du -sm "$d" | cut -f1)" -lt 10000 ] || rm -rf "$d"
+          # A write cut short (full disk, crash) can leave an empty library, which cargo trusts and rustc fails on in
+          # every later job. Wiped whole: files written at the same moment may be damaged too. Clippy leaves empty
+          # .rmeta files for our own bins and tests, so those don't count.
+          bad=$([ ! -d "$d" ] || find "$d" -type f -empty \( -name '*.dylib' -o -name '*.rlib' -o -name '*.rmeta' ! -path '*/build/myground/*' \) -print -quit)
+          [ -z "$bad" ] || { echo "empty $bad: wiping the build cache"; rm -rf "$d"; }
           echo "CARGO_TARGET_DIR=$d" >> "$GITHUB_ENV"
           # Every job checks out to a new path, and rustc drops its incremental cache when the path changes (a full
           # recompile of the crate). So the build runs in one fixed copy per runner instance. Copied by content (-c,
