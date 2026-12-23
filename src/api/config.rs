@@ -48,7 +48,7 @@ pub async fn global_config_get(State(state): State<AppState>) -> impl IntoRespon
 }
 
 /// Put the stored secrets back where `new` holds the "***" that GET shows for them.
-fn restore_redacted(new: &mut Option<BackupConfig>, stored: &Option<BackupConfig>) {
+pub(super) fn restore_redacted(new: &mut Option<BackupConfig>, stored: &Option<BackupConfig>) {
     let Some(new) = new else { return };
     let stored = stored.clone().unwrap_or_default();
     if new.password.as_deref() == Some("***") {
@@ -125,5 +125,36 @@ pub async fn global_config_update(
     match config::save_global_config(&state.data_dir, &safe_config) {
         Ok(()) => action_ok("Configuration saved").into_response(),
         Err(e) => action_err(axum::http::StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacted_secrets_come_from_the_stored_destination() {
+        let dest = |password: &str, secret: &str| {
+            Some(BackupConfig {
+                password: Some(password.into()),
+                s3_secret_key: Some(secret.into()),
+                ..Default::default()
+            })
+        };
+        let stored = dest("pw", "SK");
+
+        let mut new = dest("***", "***");
+        restore_redacted(&mut new, &stored);
+        assert_eq!(new.as_ref().unwrap().password.as_deref(), Some("pw"));
+        assert_eq!(new.unwrap().s3_secret_key.as_deref(), Some("SK"));
+
+        let mut new = dest("typed", "NEW");
+        restore_redacted(&mut new, &stored);
+        assert_eq!(new.as_ref().unwrap().password.as_deref(), Some("typed"));
+        assert_eq!(new.unwrap().s3_secret_key.as_deref(), Some("NEW"));
+
+        let mut new = dest("***", "***");
+        restore_redacted(&mut new, &None);
+        assert_eq!(new.unwrap().s3_secret_key, None);
     }
 }

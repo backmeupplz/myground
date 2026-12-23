@@ -43,10 +43,11 @@ export function JobDialog({ apps, editJob, onClose, onSaved, fixedAppId, default
   const [overriding, setOverriding] = useState(!!editJob?.repository);
 
   useEffect(() => {
-    if (!isEdit) {
-      api.globalConfig().then(setGlobalCfg).catch((e) => console.warn("Failed to load global config:", e));
-    }
+    api.globalConfig().then(setGlobalCfg).catch((e) => console.warn("Failed to load global config:", e));
   }, []);
+
+  // A result only holds for the values it tested.
+  useEffect(() => setVerifyResult(null), [destType, repository, password, s3AccessKey, s3SecretKey]);
 
   const showCustomCron = isCustomCron(schedule);
 
@@ -74,7 +75,13 @@ export function JobDialog({ apps, editJob, onClose, onSaved, fixedAppId, default
     setVerifying(true);
     setVerifyResult(null);
     try {
-      const config: BackupConfig = { repository: repository || undefined, password: password || undefined, s3_access_key: s3AccessKey || undefined, s3_secret_key: s3SecretKey || undefined };
+      // The keys the job will use: saving keeps its own when a field is emptied, then come the default's.
+      const config: BackupConfig = {
+        repository: repository || undefined,
+        password: password || undefined,
+        s3_access_key: s3AccessKey || editJob?.s3_access_key || defaultDest?.s3_access_key,
+        s3_secret_key: s3SecretKey || editJob?.s3_secret_key || defaultDest?.s3_secret_key,
+      };
       const result = await api.verifyBackup(config);
       setVerifyResult(result);
     } catch (e) {
@@ -283,7 +290,7 @@ export function JobDialog({ apps, editJob, onClose, onSaved, fixedAppId, default
                 {verifyResult && (
                   <span class={`text-xs ${verifyResult.ok ? "text-green-400" : "text-red-400"}`}>
                     {verifyResult.ok
-                      ? `OK (${verifyResult.snapshot_count ?? 0} snapshots)`
+                      ? verifyResult.message ?? `OK (${verifyResult.snapshot_count ?? 0} snapshots)`
                       : verifyResult.error}
                   </span>
                 )}

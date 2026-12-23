@@ -11,6 +11,7 @@ use crate::config::{self, BackupConfig, BackupJob};
 use crate::state::{AppState, BackupJobProgress, RestoreProgress};
 use serde::Serialize;
 
+use super::config::restore_redacted;
 use super::response::{ActionResponse, action_err, action_ok};
 
 /// Load backup config or return a 400 error response.
@@ -921,6 +922,25 @@ pub async fn restore_list(State(state): State<AppState>) -> impl IntoResponse {
         (status = 200, description = "Verification result", body = VerifyResult)
     )
 )]
-pub async fn backup_verify(Json(body): Json<BackupConfig>) -> impl IntoResponse {
-    Json(backup::verify_repo(&body).await).into_response()
+pub async fn backup_verify(
+    State(state): State<AppState>,
+    Json(body): Json<BackupConfig>,
+) -> impl IntoResponse {
+    let global = match config::load_global_config(&state.data_dir) {
+        Ok(c) => c,
+        Err(e) => return action_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    // Settings sends the default destination it read, with the secrets redacted.
+    let s3 = body
+        .repository
+        .as_deref()
+        .is_some_and(|r| r.starts_with("s3:"));
+    let stored = if s3 {
+        &global.default_remote_destination
+    } else {
+        &global.default_local_destination
+    };
+    let mut dest = Some(body);
+    restore_redacted(&mut dest, stored);
+    Json(backup::verify_repo(&dest.unwrap_or_default()).await).into_response()
 }

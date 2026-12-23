@@ -821,93 +821,113 @@ pub struct VerifyResult {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_count: Option<usize>,
+    /// What was tested when there is no restic password to count snapshots with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
+fn verify_failed(error: impl ToString) -> VerifyResult {
+    VerifyResult {
+        ok: false,
+        snapshot_count: None,
+        message: None,
+        error: Some(error.to_string()),
+    }
+}
+
+/// Check that MyGround can create the apps' repositories in a local folder.
+fn check_folder(path: &str) -> Result<(), AppError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    if !Path::new(path).is_dir() {
+        return Err(AppError::Invalid(format!("Folder not found: {path}")));
+    }
+    let c_path = std::ffi::CString::new(Path::new(path).as_os_str().as_bytes())
+        .map_err(|e| AppError::Invalid(e.to_string()))?;
+    // SAFETY: c_path is a valid NUL-terminated string that outlives the call.
+    if unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) } != 0 {
+        return Err(AppError::Invalid(format!(
+            "MyGround can't write to {path}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+/// Test a backup destination. With a restic password it opens the repository. Without one (default
+/// destinations: each app has its own password) it tests that the bucket or folder can be reached.
 pub async fn verify_repo(config: &BackupConfig) -> VerifyResult {
-    if config.repository.is_none() {
-        return VerifyResult {
-            ok: false,
-            snapshot_count: None,
-            error: Some("No repository configured".to_string()),
-        };
+    let Some(repo) = config.repository.as_deref() else {
+        return verify_failed("No repository configured");
+    };
+    let repo = config::expand_tilde(repo);
+    let s3 = repo.starts_with("s3:");
+    let config = &BackupConfig {
+        repository: Some(repo.clone()),
+        ..config.clone()
+    };
+    let reachable = if s3 {
+        crate::aws::check_bucket(config).await
+    } else {
+        // Local repos are mounted as Docker volumes — validate against sensitive paths.
+        config::validate_storage_path(&repo)
+    };
+    if let Err(e) = reachable {
+        return verify_failed(e);
     }
     if config.password.is_none() {
-        return VerifyResult {
-            ok: false,
-            snapshot_count: None,
-            error: Some("No password configured".to_string()),
-        };
-    }
-    // Local repos are mounted as Docker volumes — validate against sensitive paths.
-    if let Some(ref repo) = config.repository {
-        if !repo.starts_with("s3:") {
-            if let Err(e) = crate::config::validate_storage_path(repo) {
-                return VerifyResult {
-                    ok: false,
-                    snapshot_count: None,
-                    error: Some(e.to_string()),
-                };
-            }
+        if !s3 && let Err(e) = check_folder(&repo) {
+            return verify_failed(e);
         }
+        let place = if s3 {
+            "Bucket reached with these keys, but writing to it wasn't tested"
+        } else {
+            "Folder found and writable"
+        };
+        return VerifyResult {
+            ok: true,
+            snapshot_count: None,
+            message: Some(format!(
+                "{place}. Snapshots weren't checked: each app's backups have their own password."
+            )),
+            error: None,
+        };
     }
 
     let (args, env_file) = match prepare_restic_cmd(&["snapshots", "--json"], config, &[]) {
         Ok(v) => v,
-        Err(e) => {
-            return VerifyResult {
-                ok: false,
-                snapshot_count: None,
-                error: Some(e.to_string()),
-            };
-        }
+        Err(e) => return verify_failed(e),
     };
     let str_args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let result = run_docker_raw(&str_args).await;
     let _ = std::fs::remove_file(&env_file);
 
     match result {
-        Ok((stdout, stderr, success)) => {
-            if success {
-                let count = serde_json::from_str::<Vec<serde_json::Value>>(&stdout)
+        Ok((stdout, _, true)) => VerifyResult {
+            ok: true,
+            snapshot_count: Some(
+                serde_json::from_str::<Vec<serde_json::Value>>(&stdout)
                     .map(|v| v.len())
-                    .unwrap_or(0);
-                VerifyResult {
-                    ok: true,
-                    snapshot_count: Some(count),
-                    error: None,
-                }
-            } else if stderr.contains("wrong password") || stderr.contains("incorrect password") {
-                VerifyResult {
-                    ok: false,
-                    snapshot_count: None,
-                    error: Some("Incorrect encryption key".to_string()),
-                }
+                    .unwrap_or(0),
+            ),
+            message: None,
+            error: None,
+        },
+        Ok((_, stderr, false)) => {
+            if stderr.contains("wrong password") || stderr.contains("incorrect password") {
+                verify_failed("Incorrect encryption key")
             } else if stderr.contains("not found")
                 || stderr.contains("does not exist")
                 || stderr.contains("Is there a repository")
             {
-                VerifyResult {
-                    ok: false,
-                    snapshot_count: None,
-                    error: Some(
-                        "Repository not found. Would you like to initialize it?".to_string(),
-                    ),
-                }
+                verify_failed("Repository not found. Would you like to initialize it?")
             } else {
-                VerifyResult {
-                    ok: false,
-                    snapshot_count: None,
-                    error: Some(stderr.trim().to_string()),
-                }
+                verify_failed(stderr.trim())
             }
         }
-        Err(e) => VerifyResult {
-            ok: false,
-            snapshot_count: None,
-            error: Some(e.to_string()),
-        },
+        Err(e) => verify_failed(e),
     }
 }
 

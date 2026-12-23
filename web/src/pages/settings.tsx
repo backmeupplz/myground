@@ -87,13 +87,9 @@ export function Settings({ onLogout }: Props) {
   const [remoteVerifying, setRemoteVerifying] = useState(false);
   const [remoteVerifyResult, setRemoteVerifyResult] = useState<VerifyResult | null>(null);
 
-  const updateLocalDest = (key: string, value: string) => {
-    if (!config) return;
-    setConfig({
-      ...config,
-      default_local_destination: { ...config.default_local_destination, [key]: value || undefined },
-    });
-  };
+  // A result only holds for the destination it tested.
+  useEffect(() => setLocalVerifyResult(null), [config?.default_local_destination]);
+  useEffect(() => setRemoteVerifyResult(null), [config?.default_remote_destination]);
 
   const updateRemoteDest = (key: string, value: string) => {
     if (!config) return;
@@ -320,7 +316,7 @@ export function Settings({ onLogout }: Props) {
               {localVerifyResult && (
                 <span class={`text-xs ${localVerifyResult.ok ? "text-green-400" : "text-red-400"}`}>
                   {localVerifyResult.ok
-                    ? `Connected (${localVerifyResult.snapshot_count ?? 0} snapshots)`
+                    ? localVerifyResult.message ?? `Connected (${localVerifyResult.snapshot_count ?? 0} snapshots)`
                     : localVerifyResult.error}
                 </span>
               )}
@@ -426,7 +422,7 @@ export function Settings({ onLogout }: Props) {
               {remoteVerifyResult && (
                 <span class={`text-xs ${remoteVerifyResult.ok ? "text-green-400" : "text-red-400"}`}>
                   {remoteVerifyResult.ok
-                    ? `Connected (${remoteVerifyResult.snapshot_count ?? 0} snapshots)`
+                    ? remoteVerifyResult.message ?? `Connected (${remoteVerifyResult.snapshot_count ?? 0} snapshots)`
                     : remoteVerifyResult.error}
                 </span>
               )}

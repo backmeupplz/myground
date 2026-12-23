@@ -1059,6 +1059,65 @@ async fn saving_the_config_it_read_keeps_backup_secrets() {
     assert_eq!(stored().s3_secret_key.as_deref(), Some("NEW"));
 }
 
+// ── Test a backup destination ───────────────────────────────────────
+
+#[tokio::test]
+async fn verify_uses_the_stored_secret_for_a_redacted_one() {
+    let (app, cookie, data_dir) = app_authed_with_dir();
+    // Refused only once both keys are there, so no request goes out.
+    let repo = "s3:http://localhost/b".to_string();
+    let dest =
+        serde_json::json!({"repository": repo, "s3_access_key": "AK", "s3_secret_key": "***"});
+    let path = "/api/backup/verify";
+
+    let (status, json) = post_json_auth(app.clone(), path, &dest.to_string(), &cookie).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["error"], "Enter the S3 access key and secret key");
+
+    let mut cfg = myground::config::load_global_config(&data_dir).unwrap();
+    cfg.default_remote_destination = Some(myground::config::BackupConfig {
+        repository: Some(repo),
+        s3_access_key: Some("AK".into()),
+        s3_secret_key: Some("SK".into()),
+        ..Default::default()
+    });
+    myground::config::save_global_config(&data_dir, &cfg).unwrap();
+    let (_, json) = post_json_auth(app, path, &dest.to_string(), &cookie).await;
+    let error = json["error"].as_str().unwrap();
+    assert!(error.starts_with("Backups run in a container"), "{error}");
+}
+
+#[tokio::test]
+async fn verify_tests_the_folder_of_a_local_destination() {
+    let (app, cookie, data_dir) = app_authed_with_dir();
+    let verify = async |repo: std::path::PathBuf| {
+        let body = serde_json::json!({ "repository": repo }).to_string();
+        let (_, json) = post_json_auth(app.clone(), "/api/backup/verify", &body, &cookie).await;
+        json
+    };
+
+    let json = verify(data_dir.clone()).await;
+    assert_eq!(json["ok"], true, "{json}");
+    assert!(
+        json["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Folder found")
+    );
+    assert!(json.get("snapshot_count").is_none());
+
+    let missing = data_dir.join("missing");
+    let json = verify(missing.clone()).await;
+    assert_eq!(json["ok"], false);
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Folder not found")
+    );
+    assert!(!missing.exists());
+}
+
 // ── App rename ──────────────────────────────────────────────────────
 
 #[tokio::test]

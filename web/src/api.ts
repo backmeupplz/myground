@@ -259,6 +259,8 @@ export interface BackupJobProgress {
 export interface VerifyResult {
   ok: boolean;
   snapshot_count?: number;
+  /** What was tested when there is no restic password to count snapshots with. */
+  message?: string;
   error?: string;
 }
 
