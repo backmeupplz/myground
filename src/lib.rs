@@ -12,6 +12,7 @@ pub mod docker;
 pub mod error;
 pub mod feedback;
 pub mod gpu;
+pub mod images;
 pub mod linking;
 pub mod netns;
 pub mod registry;

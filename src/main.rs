@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use clap::{Parser, Subcommand};
+use myground::images::format_bytes;
 
 #[derive(Parser)]
 #[command(
@@ -1033,27 +1034,6 @@ async fn cmd_tailscale_disable(state: &myground::AppState) {
     myground::tailscale::logout_exit_node().await;
     let _ = myground::tailscale::stop_exit_node(&state.data_dir).await;
     println!("Private network disabled.");
-}
-
-// ── Formatting ──────────────────────────────────────────────────────────────
-
-fn format_bytes(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = KIB * 1024;
-    const GIB: u64 = MIB * 1024;
-    const TIB: u64 = GIB * 1024;
-
-    if bytes >= TIB {
-        format!("{:.1}T", bytes as f64 / TIB as f64)
-    } else if bytes >= GIB {
-        format!("{:.1}G", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1}M", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1}K", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes}B")
-    }
 }
 
 #[cfg(test)]

@@ -60,7 +60,7 @@ MyGround is an open-source alternative to Umbrel and CasaOS: it lets you self-ho
 - **GPU passthrough** — automatic GPU detection for Immich ML, Jellyfin transcoding, and Ollama
 - **Web dashboard** — manage apps, backups, and settings from your browser
 - **CLI + REST API** — full control from terminal or scripts ([API docs](https://myground.online/docs.html))
-- **Auto-updates** — keep apps up to date automatically
+- **Auto-updates** — keep apps up to date automatically; replaced Docker images are deleted
 
 ## Install
 

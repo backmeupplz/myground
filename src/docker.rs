@@ -9,9 +9,10 @@ use utoipa::ToSchema;
 /// Prefix used for all MyGround container names.
 pub const CONTAINER_PREFIX: &str = "myground-";
 
-/// Try to connect to the Docker daemon. Returns None if unavailable.
+/// Try to connect to the Docker daemon at a unix:// DOCKER_HOST, or else the default socket (a
+/// `docker context` isn't followed). Returns None if unavailable.
 pub fn connect() -> Option<Docker> {
-    let docker = Docker::connect_with_socket_defaults().ok()?;
+    let docker = Docker::connect_with_unix_defaults().ok()?;
     Some(docker)
 }
 

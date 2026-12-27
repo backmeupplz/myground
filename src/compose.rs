@@ -417,11 +417,18 @@ pub async fn run_streaming(
     Ok(())
 }
 
+/// Delete the images a deploy replaced, in the background: it waits for the app to come up.
+fn clean_up_when_up(base: &Path, app_id: &str) {
+    let (base, id) = (base.to_path_buf(), app_id.to_string());
+    tokio::spawn(async move { crate::images::clean_up_after_deploy(&base, &id).await });
+}
+
 /// Deploy (pull + start) an app without streaming output.
 pub async fn deploy(base: &Path, app_id: &str) -> Result<(), AppError> {
     let svc_dir = config::app_dir(base, app_id);
     let compose_cmd = detect_command().await?;
 
+    crate::images::remember(base, app_id, None).await;
     run(&compose_cmd, &svc_dir, &["pull"]).await?;
     // --force-recreate ensures stale containers from previous installs are replaced
     run(
@@ -437,6 +444,9 @@ pub async fn deploy(base: &Path, app_id: &str) -> Result<(), AppError> {
         if let Ok(content) = std::fs::read_to_string(&compose_path) {
             if let Some(image_ref) = crate::updates::extract_primary_image(&content) {
                 if let Ok(digest) = crate::updates::get_image_digest(&image_ref).await {
+                    let _lock = crate::backup::STATE_PERSIST_LOCK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if let Ok(mut svc_state) = config::load_existing_app_state(base, app_id) {
                         svc_state.image_digest = Some(digest);
                         svc_state.latest_image_digest = None;
@@ -448,6 +458,7 @@ pub async fn deploy(base: &Path, app_id: &str) -> Result<(), AppError> {
         }
     }
 
+    clean_up_when_up(base, app_id);
     Ok(())
 }
 
@@ -462,6 +473,7 @@ pub async fn deploy_streaming(
     let compose_cmd = detect_command().await?;
 
     let _ = tx.send("Pulling images...".to_string()).await;
+    crate::images::remember(base, app_id, None).await;
     run_streaming(&compose_cmd, &svc_dir, &["pull"], &tx).await?;
 
     let _ = tx.send("Starting containers...".to_string()).await;
@@ -480,6 +492,9 @@ pub async fn deploy_streaming(
         if let Ok(content) = std::fs::read_to_string(&compose_path) {
             if let Some(image_ref) = crate::updates::extract_primary_image(&content) {
                 if let Ok(digest) = crate::updates::get_image_digest(&image_ref).await {
+                    let _lock = crate::backup::STATE_PERSIST_LOCK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if let Ok(mut svc_state) = config::load_existing_app_state(base, app_id) {
                         svc_state.image_digest = Some(digest);
                         svc_state.latest_image_digest = None;
@@ -491,6 +506,7 @@ pub async fn deploy_streaming(
         }
     }
 
+    clean_up_when_up(base, app_id);
     Ok(())
 }
 

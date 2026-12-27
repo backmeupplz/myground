@@ -879,6 +879,8 @@
 
 <p>Both can be toggled independently. Manual update checks and installs are always available in the Updates page.</p>
 
+<p>Once an updated app is running again, MyGround deletes the Docker images the update replaced, so old versions don't fill the disk. If the app doesn't come up, its previous images stay. This covers old versions of the images your MyGround apps use, and never an image that a container uses.</p>
+
 <h2 id="troubleshooting">Troubleshooting</h2>
 
 <h3>Docker services unreachable when using Tailscale exit node</h3>

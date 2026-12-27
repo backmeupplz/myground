@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -383,6 +383,13 @@ pub struct InstalledAppState {
     /// parses, so a password YAML altered at install stays as the database got it.
     #[serde(default)]
     pub escaped_values: bool,
+    /// Image versions a later one may have replaced, by image id, with their `image:` reference
+    /// (see `images`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub old_images: BTreeMap<String, String>,
+    /// The image ids the app ran on when it was last up.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub good_images: BTreeSet<String>,
 }
 
 // ── Generic TOML helpers ────────────────────────────────────────────────────

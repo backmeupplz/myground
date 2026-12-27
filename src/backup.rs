@@ -240,9 +240,11 @@ pub async fn run_restic(
 
 // ── Public API ──────────────────────────────────────────────────────────────
 
-/// Pull the restic Docker image.
+/// Pull the restic Docker image, deleting the version it replaces.
 pub async fn ensure_restic_image() -> Result<(), AppError> {
+    let before = crate::images::inspect(RESTIC_IMAGE).await;
     run_docker(&["pull", RESTIC_IMAGE], "Docker pull failed").await?;
+    crate::images::delete_replaced(RESTIC_IMAGE, before).await;
     Ok(())
 }
 

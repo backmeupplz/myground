@@ -1124,6 +1124,15 @@ pub fn install_app_setup(
         escaped_values: kept
             .as_ref()
             .is_none_or(|k| k.escaped_values || k.env_overrides.is_empty()),
+        old_images: kept
+            .as_ref()
+            .map(|k| k.old_images.clone())
+            .unwrap_or_default(),
+        // Still the images to go back to if it was removed over a failed update.
+        good_images: kept
+            .as_ref()
+            .map(|k| k.good_images.clone())
+            .unwrap_or_default(),
     };
     config::save_app_state(base, &instance_id, &state)?;
 

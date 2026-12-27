@@ -486,7 +486,7 @@ pub async fn bind_domain(
     let client = CloudflareClient::new(api_token);
 
     // If app already has a domain binding, remove old DNS record first
-    let mut svc_state = config::load_app_state(base, app_id)?;
+    let svc_state = config::load_app_state(base, app_id)?;
     if let Some(ref old_domain) = svc_state.domain {
         if let Some(ref old_record_id) = old_domain.dns_record_id {
             let _ = client
@@ -504,6 +504,17 @@ pub async fn bind_domain(
         zone_id: zone_id.to_string(),
         zone_name: zone_name.to_string(),
         dns_record_id: Some(record_id),
+    };
+    // Loaded again: the calls above take a while and other code saves this state too.
+    let mut svc_state = match config::load_existing_app_state(base, app_id) {
+        Ok(s) => s,
+        Err(e) => {
+            // Purged meanwhile
+            if let Some(ref record_id) = binding.dns_record_id {
+                let _ = client.delete_dns_record(zone_id, record_id).await;
+            }
+            return Err(e);
+        }
     };
     svc_state.domain = Some(binding.clone());
     config::save_app_state(base, app_id, &svc_state)?;
@@ -527,10 +538,8 @@ pub async fn unbind_domain(base: &Path, app_id: &str) -> Result<(), AppError> {
     let account_id = cf_config.account_id.as_deref();
     let tunnel_id = cf_config.tunnel_id.as_deref();
 
-    let mut svc_state = config::load_app_state(base, app_id)?;
-    let domain = svc_state
+    let domain = config::load_app_state(base, app_id)?
         .domain
-        .take()
         .ok_or_else(|| AppError::Io("App has no domain binding".to_string()))?;
 
     // Delete DNS record (best-effort)
@@ -541,8 +550,11 @@ pub async fn unbind_domain(base: &Path, app_id: &str) -> Result<(), AppError> {
         }
     }
 
-    // Save cleared state
-    config::save_app_state(base, app_id, &svc_state)?;
+    // Save cleared state, loaded again since the call above takes a while (it may be purged by now)
+    if let Ok(mut svc_state) = config::load_existing_app_state(base, app_id) {
+        svc_state.domain = None;
+        config::save_app_state(base, app_id, &svc_state)?;
+    }
 
     // Update tunnel ingress
     if let (Some(token), Some(aid), Some(tid)) = (api_token, account_id, tunnel_id) {

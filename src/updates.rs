@@ -1,8 +1,10 @@
 use std::path::Path;
 
+use crate::backup::STATE_PERSIST_LOCK;
 use crate::compose;
 use crate::config::{self, UpdateConfig};
 use crate::error::AppError;
+use crate::images;
 
 // ── Image digest tracking ──────────────────────────────────────────────────
 
@@ -94,6 +96,7 @@ pub async fn check_app_update(
     };
 
     // Pull the latest version quietly
+    images::remember(data_dir, app_id, Some(&image_ref)).await;
     let pull = tokio::process::Command::new("docker")
         .args(["pull", "-q", &image_ref])
         .output()
@@ -116,6 +119,7 @@ pub async fn check_app_update(
     };
 
     // Update app state
+    let _lock = STATE_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut svc_state = config::load_existing_app_state(data_dir, app_id)?;
     svc_state.update_available = has_update;
     svc_state.latest_image_digest = if has_update { Some(new_digest) } else { None };
@@ -226,25 +230,12 @@ pub async fn update_app_streaming(
     // Re-deploy (pull + up -d)
     compose::deploy_streaming(data_dir, app_id, tx.clone()).await?;
 
-    // Record the new digest
-    let svc_state = config::load_app_state(data_dir, app_id)?;
-    let svc_dir = config::app_dir(data_dir, app_id);
-    let compose_path = svc_dir.join("docker-compose.yml");
-    if compose_path.exists() {
-        let content = std::fs::read_to_string(&compose_path)
-            .map_err(|e| AppError::Io(format!("Read compose: {e}")))?;
-        if let Some(image_ref) = extract_primary_image(&content) {
-            if let Ok(digest) = get_image_digest(&image_ref).await {
-                let mut svc_state = svc_state;
-                svc_state.image_digest = Some(digest);
-                svc_state.latest_image_digest = None;
-                svc_state.update_available = false;
-                svc_state.last_update_check = Some(chrono::Utc::now().to_rfc3339());
-                // Not over a purge that happened meanwhile.
-                config::load_existing_app_state(data_dir, app_id)?;
-                config::save_app_state(data_dir, app_id, &svc_state)?;
-            }
-        }
+    // The deploy recorded the new digest. Fails for an app that was purged meanwhile.
+    {
+        let _lock = STATE_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut svc_state = config::load_existing_app_state(data_dir, app_id)?;
+        svc_state.last_update_check = Some(chrono::Utc::now().to_rfc3339());
+        config::save_app_state(data_dir, app_id, &svc_state)?;
     }
 
     let _ = tx.send("Update complete.".to_string()).await;
@@ -544,6 +535,9 @@ pub async fn check_all_updates(
         .buffer_unordered(5)
         .fold(0usize, |acc, n| async move { acc + n })
         .await;
+
+    // Versions the pulls above replaced before they ever ran, and whatever earlier updates left.
+    images::sweep(data_dir).await;
 
     let myground_update = check_myground_update(data_dir).await.unwrap_or(false);
 
